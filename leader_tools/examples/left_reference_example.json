@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "side": "left",
+  "calibrated": false,
+  "reference_counts": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "note": "Placeholder only. Not measured encoder calibration."
+}

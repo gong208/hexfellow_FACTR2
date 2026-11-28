@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import sys
 import time
 import xml.etree.ElementTree as ET
 
@@ -122,7 +123,7 @@ class InteractiveIKViewer(DABaseInterface):
         return True
 
     def run(self):
-        if not os.environ.get('DISPLAY'):
+        if sys.platform != 'darwin' and not os.environ.get('DISPLAY'):
             raise RuntimeError('Interactive IK needs a desktop DISPLAY; run this command in a desktop terminal')
         import mujoco
         import mujoco.viewer

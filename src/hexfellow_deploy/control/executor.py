@@ -98,6 +98,22 @@ class PoseExecutor:
         self.best_arm_error = float("inf")
         self.last_progress_s = measured["timestamp_s"]
 
+    def submit_left_joints(self, values, measured, *, expires_s):
+        """Leader joint target with right arm and lift anchored to startup encoders."""
+        validate_sensor_packet(measured)
+        if self.startup is not None or self.manual_base_command is not None:
+            raise ValueError('Joint input cannot share startup or manual-base ownership')
+        from ..robot.joints import LEFT
+        if set(values) != set(LEFT):
+            raise ValueError('Leader target requires exactly left J1..J7')
+        target = dict(self.ik.joint_hold_reference)
+        target.update(values)
+        self.ik.track_joints(target, expires_s=expires_s)
+        self.target = None
+        self.navigation = None
+        self.requires_base = False
+        self.needs_observation = False
+
     def hold(self, measured):
         validate_sensor_packet(measured)
         if self.startup is not None:
@@ -184,6 +200,11 @@ class PoseExecutor:
                    "gripper_open": dict(self.gripper)}
         diagnostic = {"arrived": False, "mode": "hold", "needs_observation": self.needs_observation,
                       "ik_status": ik_diagnostic.status}
+        if self.ik.joint_targets is not None:
+            errors = {n: float(self.ik.joint_targets[n]-measured['joint_positions'][n]) for n in JOINTS}
+            diagnostic.update(mode='joint_follow', joint_error_rad=errors,
+                              arrived=max(abs(v) for v in errors.values()) < .01)
+            return command, diagnostic
         if self.startup is not None:
             diagnostic.update(self.startup.update(measured))
             return command, diagnostic

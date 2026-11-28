@@ -1,3 +1,4 @@
+import hashlib
 import struct
 import sys
 from multiprocessing import shared_memory
@@ -15,6 +16,18 @@ from hexfellow_deploy.runtime.components.comms.base_comm import DABaseComm
 # unlink ourselves), which avoids the "N leaked shared_memory objects" warnings
 # under fork. No-op on older runtimes (e.g. the 3.10 ROS robot env).
 _TRACK_KW = {"track": False} if sys.version_info >= (3, 13) else {}
+
+# Darwin limits POSIX shared-memory and semaphore names much more aggressively
+# than Linux. Keep the public topic name unchanged, but derive a deterministic
+# short kernel-object name so owners and unrelated attachers still agree.
+_DARWIN_POSIX_NAME_LIMIT = 28
+
+
+def _platform_ipc_name(name: str) -> str:
+    if sys.platform != "darwin" or len(name) <= _DARWIN_POSIX_NAME_LIMIT:
+        return name
+    prefix = "/da_" if name.startswith("/") else "da_"
+    return prefix + hashlib.sha256(name.encode("utf-8")).hexdigest()[:20]
 
 
 class DASHMComm(DABaseComm):
@@ -41,7 +54,10 @@ class DASHMComm(DABaseComm):
         super().__init__(name)
         self._size = size
         self._create = create
-        self._sem_name = f"{self._SEM_PREFIX}{self._name}{self._SEM_SUFFIX}"
+        self._shm_name = _platform_ipc_name(self._name)
+        self._sem_name = _platform_ipc_name(
+            f"{self._SEM_PREFIX}{self._name}{self._SEM_SUFFIX}"
+        )
         self._shm = None
         self._sem = None
 
@@ -57,7 +73,7 @@ class DASHMComm(DABaseComm):
             logging.getLogger("DASHMComm").info(f"Creating shared memory {self._name}")
             # remove any stale segment / semaphore from a previous crashed run
             try:
-                stale = shared_memory.SharedMemory(name=self._name)
+                stale = shared_memory.SharedMemory(name=self._shm_name)
                 stale.close()
                 stale.unlink()
             except FileNotFoundError:
@@ -81,7 +97,7 @@ class DASHMComm(DABaseComm):
                     f"({self._sem_name}) — is the owner (DAManager) running?"
                 ) from e
         self._shm = shared_memory.SharedMemory(
-            name=self._name, create=self._create, size=self._size, **_TRACK_KW
+            name=self._shm_name, create=self._create, size=self._size, **_TRACK_KW
         )
         # When attaching, SharedMemory ignores the requested size and adopts the
         # segment's actual size, so an undersized declaration would otherwise

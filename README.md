@@ -21,6 +21,24 @@ cd hexfellow-deploy-106
 Then open the interactive IK simulator (see below). Nothing in the simulation commands
 opens hardware.
 
+## Left leader arm: joint-by-joint teleoperation
+
+The leader tools are included in this repository and share its `.venv`.
+Install the optional dependencies into the existing simulation environment:
+
+```bash
+uv pip install --python .venv/bin/python --no-build-isolation -e '.[sim,dev,leader]'
+bash scripts/leader.sh preview --live --reset             # Capture your own stationary reference; read-only motors
+bash scripts/leader.sh preview --live    # Kinematic mapping check
+bash scripts/leader.sh simulate --live   # J1–J7 joint targets through MIT dynamics, no Cartesian IK
+```
+
+Run these commands separately. See [leader_tools/README.md](leader_tools/README.md) for
+port selection, calibration, pause/resume and offline tests. Current calibration lives
+in ignored `configs/local/leader_arm/`; portable examples are tracked under `leader_tools/examples/`.
+Runtime output goes to ignored `runs/leader_arm/`. The leader reader opens only the
+Dynamixel serial port; the follower backend for this launcher is simulation-only.
+
 ## 1. Robot model (URDF)
 
 `robot_resources/urdf/`

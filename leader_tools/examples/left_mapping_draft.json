@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "side": "left",
+  "calibrated": false,
+  "reference_status": "needs_capture",
+  "reference_file": "left_reference_example.json",
+  "reference_joint_deg": [
+    90,
+    90,
+    90,
+    0,
+    0,
+    0,
+    0
+  ],
+  "signs": [
+    1,
+    1,
+    -1,
+    1,
+    -1,
+    -1,
+    1
+  ],
+  "counts_per_turn": 4096,
+  "encoder_branch_handling": "nearest_reference_at_start_then_continuous_unwrap",
+  "note": "Example for this left-arm layout. Capture your own reference before live use; recheck signs on another assembly."
+}

@@ -36,6 +36,13 @@ def check_locked(lock: LockType) -> bool:
 
 
 def set_rt(policy="fifo", prio=50):
+    required = (
+        "SCHED_FIFO", "SCHED_RR", "sched_setscheduler", "sched_getscheduler",
+        "sched_getparam", "sched_param",
+    )
+    if any(not hasattr(os, name) for name in required):
+        logging.warning("Realtime POSIX scheduling is unavailable on this platform.")
+        return False
     pol = {"fifo": os.SCHED_FIFO, "rr": os.SCHED_RR}[policy]
     try:
         os.sched_setscheduler(0, pol, os.sched_param(prio))
@@ -58,6 +65,9 @@ def set_rt(policy="fifo", prio=50):
 
 def set_affinity(affinity: int | List[int]) -> bool:
     """Set the affinity of the current process."""
+    if not hasattr(os, "sched_setaffinity"):
+        logging.warning("CPU affinity is unavailable on this platform.")
+        return False
     try:
         if isinstance(affinity, int):
             affinity = [affinity]

@@ -1,0 +1,145 @@
+# Left leader arm tools
+
+These tools share this repository and its root `.venv` with the Hexfellow controller,
+simulator and robot assets. Run the commands below from the repository root. They do
+not depend on a particular username, absolute checkout path or previous run output.
+
+## Installation
+
+Follow the main README to install the simulation environment and native extension,
+then add the leader dependencies:
+
+```bash
+uv pip install --python .venv/bin/python --no-build-isolation -e '.[sim,dev,leader]'
+```
+
+The `leader` extra includes dynamixel-sdk 4.1.0 and pyserial 3.5. An existing working
+environment does not need to be recreated. The launcher uses `mjpython` for GUI
+commands on macOS and Python on Linux.
+
+## Usage
+
+The left arm uses XM430-W210 motors for IDs 1–2 and XC330-T288 motors for IDs 3–7,
+at 1 Mbps with Protocol 2.0. The default port is `/dev/cu.usbserial-FTAAMPJG`;
+use `--port` to select the device on another computer.
+
+DYNAMIXEL Wizard 2 owns hardware health checks. Disconnect Wizard before opening the
+port with a reader or viewer, and run only one serial client at a time. Leader
+communication uses only PING, READ and SYNC_READ; it does not change motor settings
+or command motor motion.
+
+```bash
+# Read raw counts without a GUI or a saved calibration.
+# bash scripts/leader.sh preview --read --seconds 10
+# Optional stationary raw capture; this does not update the mapping.
+# bash scripts/leader.sh preview --read --seconds 5 --capture left_reference.json
+# Display live pose, raw counts, relative changes and mapped joint angles.
+bash scripts/leader.sh preview --live
+# Capture a software reference and continue in the same live viewer.
+bash scripts/leader.sh preview --live --reset
+# Follow the mapped joint angles in the dynamics simulator.
+bash scripts/leader.sh simulate --live
+```
+
+Run one serial client at a time. In a live preview, press **R** with the viewer
+focused to reset the reference without closing the window. `--reset` starts the
+same operation on launch. Place the arm in the intended hanging pose and hold it
+steady: the operation allows three seconds to prepare and five seconds to capture.
+It checks the final approximately one second for a stationary reference. If that
+window is unstable, the old reference remains active; press R to retry. Closing
+the viewer before capture completes cancels the pending reset.
+
+A successful reset backs up the mapping, preserves previous references and updates
+the preview immediately. It assigns the current physical pose to the existing
+model reference angles `[90,90,90,0,0,0,0]` degrees, retaining direction signs
+`[+1,+1,-1,+1,-1,-1,+1]`. It does not move the arm or change motor registers.
+Preview and simulation share the saved mapping; restart an already running
+simulation to load the new reference. Check pose alignment visually after resetting.
+
+### Physical left-arm reference example
+
+![Physical left leader arm in its hanging reference pose](docs/left_reference_pose.png)
+
+The photo above was supplied with the second reference capture (`left_reference_02`)
+on November 27, 2026. It illustrates the intended hanging pose: the upper arm and
+forearm hang downward, with the wrist and end bracket aligned as shown. Support
+the shoulder/base in its intended orientation and hold the arm stationary during
+capture. This is a visual pose example, not a precise angle measurement or a set
+of encoder values to copy to another assembly.
+
+"Zeroing" means recording this physical pose as the software reference. Its model
+coordinates are `[90,90,90,0,0,0,0]` degrees, not seven zero angles. Encoder reference
+counts depend on the assembly and must be captured locally.
+
+`preview` displays the seven joint angles directly in a kinematic model. By default,
+it builds a temporary model from repository assets. Live preview automatically
+records raw samples under `runs/leader_arm/`; `--log path/to/new.jsonl` selects a
+new log file. The terminal shows raw `counts`, `delta_deg` relative to the first
+sample, and mapped `q_deg`. Only `q_deg` uses the saved reference and direction
+signs. `--read --help` lists the terminal reader's rate, duration, log and capture
+options. The old `read` and `reset` commands remain available for compatibility.
+
+`simulate` follows joint angles through dynamics: calibrated angles → joint-space
+targets → constrained references → MIT actuation → MuJoCo. End-effector poses are not
+control inputs, and Cartesian IK is not used. The right arm and lift retain their
+startup joint targets; the mobile base receives no motion commands.
+
+The window and terminal display each joint's target angle minus its measured angle.
+Press Space for HOLD, Enter to resume, or Q to quit. Velocity, acceleration, jerk,
+collision and MIT constraints remain active, so fast motion may produce tracking lag.
+
+## Configuration and Git
+
+- `leader_tools/examples/`: tracked example configurations. Encoder reference counts
+  are placeholders and must not be used directly with a physical arm.
+- `configs/local/leader_arm/`: calibration, captured reference counts and backups for
+  the current arm; excluded by the root `.gitignore`.
+- `runs/leader_arm/`: acquisition and simulation logs; excluded from Git.
+- `.venv/`, caches and compiled artifacts: not committed.
+
+On first use, the tools create local configuration from the examples. After a fresh
+clone, run `preview --live --reset` before using a physical leader; a new assembly also requires
+verification of joint directions. Existing calibration on this computer was preserved
+during repository consolidation, so relocation alone does not require recalibration.
+
+To intentionally share a calibration, save it in a designated tracked directory and
+select it with `--mapping path/to/mapping.json`. Include the file named by
+`reference_file` as well as the mapping itself.
+
+Angles are computed as:
+
+```text
+q_ref + sign * (unwrapped_counts - reference_counts) * 2π / 4096
+```
+
+At startup, the mapping selects the equivalent encoder turn nearest the saved
+reference, then continuously unwraps successive samples. Start within 180 degrees
+of the reference on each axis; physical motion between consecutive samples must
+also be less than 180 degrees. The mapping does not automatically zero an arbitrary
+starting pose, and logs retain the raw encoder counts. The 90-degree J3 reference
+is a model-coordinate offset, not a motor fault or an additional physical rotation.
+
+## Offline validation
+
+```bash
+bash scripts/leader.sh test -v
+bash scripts/leader.sh preview --headless
+bash scripts/leader.sh simulate --demo --headless
+bash scripts/leader.sh simulate --demo
+```
+
+None of these commands opens the serial port. `--demo` runs a small J4 bend-and-return
+trajectory over 20 seconds. To replay a raw reader log:
+
+```bash
+bash scripts/leader.sh simulate --replay path/to/reader.jsonl
+```
+
+The controller accepts `joint_target` requests only when `leader_joint_control` is
+explicitly enabled and the backend is simulation. Requests have a lease of at most
+250 ms; expired input transitions to HOLD. This input path does not authorize
+physical Hexfellow execution.
+
+Mechanical design:
+[Hexfellow Teleop Leader Arm Design](https://github.com/RenoZhao19/Hexfellow-Teleop-Leader-Arm-Design).
+The 65% geometric scale does not apply to joint angles.

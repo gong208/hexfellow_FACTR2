@@ -16,10 +16,13 @@ from .workspace import activate, build_shared_executor
 class ControlComponent(DABaseInterface):
     def __init__(self, name, request, status, frames, feedback, backend_status, workspace,
                  output, period_s, time_budget, health_timeout_s=.1, startup_carry=False,
-                 inject_every=0, inject_delay_s=0., receipts=None, interactive_hardware=False):
+                 inject_every=0, inject_delay_s=0., receipts=None, interactive_hardware=False, leader_joint_control=False):
         super().__init__(name, [request, status, frames, feedback, backend_status]
                          +([receipts] if receipts is not None else []), time_budget)
         self.interactive_hardware = interactive_hardware
+        self.leader_joint_control = leader_joint_control
+        if leader_joint_control and interactive_hardware:
+            raise ValueError("Leader joint input is simulation-only")
         self.receipts = receipts
         self.request, self.status = request, status
         self.frames, self.feedback, self.backend_status = frames, feedback, backend_status
@@ -83,6 +86,8 @@ class ControlComponent(DABaseInterface):
         publisher.start()
         try:
             plant = BackendProxy(self.frames, self.feedback, self.backend_status, receipts=self.receipts)
+            if self.leader_joint_control and (self.backend_status.get() or {}).get("backend") != "simulation":
+                raise ValueError("Leader joint input is simulation-only")
             executor = build_shared_executor(plant.metadata, self.period)
             from .manual_tcp import ManualTCPControl
             manual = ManualTCPControl(executor, self.period) if self.interactive_hardware else None
@@ -143,6 +148,10 @@ class ControlComponent(DABaseInterface):
                             if not 0 <= time.monotonic()-float(request['created_s']) <= .5:
                                 raise ValueError('Scan pulse timestamp is invalid or expired')
                             executor.scan_pulse(request['delta_xy_m'], request['yaw_rad'], measured)
+                        elif request["operation"] == "joint_target":
+                            if not self.leader_joint_control:
+                                raise ValueError("Joint input is not enabled for this controller")
+                            executor.submit_left_joints(request["joint_positions"], measured, expires_s=float(request["expires_s"]))
                         elif request["operation"] == "target":
                             observed = request["observed"]
                             if started-observed["timestamp_s"] > 90:

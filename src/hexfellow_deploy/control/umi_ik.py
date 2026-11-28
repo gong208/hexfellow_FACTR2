@@ -90,6 +90,8 @@ class UMIPinkIK:
         self.last_source = None
         self.tracking_requested = False
         self.targets = None
+        self.joint_targets = None
+        self.joint_deadline = None
         self.target_twists = None
         self.target_accelerations = None
         self.target_sample_timestamp = None
@@ -158,13 +160,31 @@ class UMIPinkIK:
                     raise ValueError(f'Target {label} must contain finite 6-vectors')
                 result[side] = self.policy_T_umi[side].inverse().action @ value
             converted.append(result)
+        self.joint_targets = self.joint_deadline = None
         self.requested_targets = {side: self.pin.SE3(rotation, position) * self.policy_T_umi[side]
                                   for side, (position, rotation) in targets.items()}
         self.target_twists, self.target_accelerations = converted
         self.target_sample_timestamp = sample_timestamp_s
         self.tracking_requested = True
 
+    def track_joints(self, joints, *, expires_s):
+        """Full encoder-space target; uses the core joint objective, not TCP IK."""
+        if set(joints) != set(JOINTS) or not all(np.isfinite(v) for v in joints.values()):
+            raise ValueError('Joint target must contain all 15 finite encoder coordinates')
+        q = self.vector(joints)
+        if np.any(q < self.core.model.lowerPositionLimit) or np.any(q > self.core.model.upperPositionLimit):
+            raise ValueError('Joint target exceeds model joint limits')
+        now = self.control_clock() if self.control_clock else expires_s - .25
+        if not np.isfinite(expires_s) or not 0 < expires_s-now <= .25:
+            raise ValueError('Joint input lease must be fresh and at most 250 ms')
+        self.joint_targets = dict(joints)
+        self.joint_deadline = expires_s
+        self.target_twists = self.target_accelerations = None
+        self.target_sample_timestamp = None
+        self.tracking_requested = True
+
     def hold(self):
+        self.joint_targets = self.joint_deadline = None
         self.tracking_requested = False
         self.target_twists = self.target_accelerations = None
         self.target_sample_timestamp = None
@@ -182,6 +202,7 @@ class UMIPinkIK:
                         state_timestamp=measured['timestamp_s'],
                         stationary_reference=stationary_reference)
         self.targets = poses
+        self.joint_hold_reference = dict(measured['joint_positions'])
         self.initialized = True
         if not self.tracking_requested:
             self.core.request_stop()
@@ -189,6 +210,8 @@ class UMIPinkIK:
     def step(self, measured):
         validate_sensor_packet(measured)
         control_timestamp = self.control_clock() if self.control_clock else measured['timestamp_s']
+        if self.joint_deadline is not None and control_timestamp >= self.joint_deadline:
+            self.hold()
         self.check_target_time(control_timestamp)
         q = self.vector(measured["joint_positions"])
         velocity = self.vector(measured["joint_velocities"])
@@ -197,7 +220,8 @@ class UMIPinkIK:
         if self.tracking_requested:
             if self.core.control_state == "HOLD":
                 self.core.resume_tracking()
-            self.targets = self.requested_targets
+            if self.joint_targets is None:
+                self.targets = self.requested_targets
         received = self.feedback_provider(measured) if self.feedback_provider else None
         # The public epoch includes hands; IK uses the original native group
         # clocks, with joint changes checked against their own device clock.
@@ -207,7 +231,8 @@ class UMIPinkIK:
                                 control_timestamp=control_timestamp,
                                 feedback_received=received, feedback_policy="strict",
                                 target_twists=self.target_twists,
-                                target_accelerations=self.target_accelerations)
+                                target_accelerations=self.target_accelerations,
+                                posture_target=None if self.joint_targets is None else self.vector(self.joint_targets))
         if not result.executable or result.diagnostics.fault:
             excess = [f'{name}={velocity[i]:.6f} (limit {self.core.model.velocityLimit[i]:.6f})'
                       for name, i in self.indices.items()

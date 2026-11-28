@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import signal
 import multiprocessing as mp
+import sys
+import threading
 import time
 import uuid
 
@@ -159,7 +161,56 @@ def read_final_reports(output, selected_backend):
     return control, backend, health, termination, decision, errors
 
 
+def run_with_main_thread_component(manager, component):
+    """Run a Cocoa-backed macOS component inline after forking other workers."""
+    processes = [process for process in manager._processes if process.name != component.name]
+    if len(processes) == len(manager._processes):
+        raise ValueError(f'No process registered for inline component {component.name}')
+    for process in processes:
+        process.start()
+    monitoring_stop = threading.Event()
+
+    def monitor_health():
+        while not monitoring_stop.wait(.05):
+            manager._poll_health()
+
+    monitor = threading.Thread(target=monitor_health, name='component-health', daemon=True)
+    monitor.start()
+    try:
+        manager._run_with_priority(
+            component.name, component.run, 10,
+            manager._affinities.get(component.name, None),
+        )
+    finally:
+        monitoring_stop.set()
+        monitor.join(1.)
+        manager._shutdown()
+
+
+def relaunch_interactive_with_mjpython():
+    """Enter MuJoCo's Cocoa-aware interpreter for a macOS interactive run."""
+    if (sys.platform != 'darwin' or '--interactive-ik' not in sys.argv
+            or os.environ.get('MJPYTHON_BIN')):
+        return
+    mjpython = Path(sys.executable).with_name('mjpython')
+    if not mjpython.is_file():
+        raise RuntimeError('MuJoCo mjpython is required for interactive IK on macOS')
+    environment = os.environ.copy()
+    python_lib = str(Path(sys.base_prefix)/'lib')
+    previous = environment.get('DYLD_FALLBACK_LIBRARY_PATH')
+    environment['DYLD_FALLBACK_LIBRARY_PATH'] = (
+        python_lib if not previous else python_lib+os.pathsep+previous
+    )
+    os.execve(str(mjpython), [str(mjpython), '-m', 'hexfellow_deploy.cli', *sys.argv[1:]], environment)
+
+
 def main():
+    relaunch_interactive_with_mjpython()
+    # The runtime intentionally shares initialized topic objects and defines
+    # short-lived process targets around the active manager. Linux uses fork by
+    # default; select the same model explicitly on macOS, whose default is spawn.
+    if sys.platform == "darwin":
+        mp.set_start_method("fork", force=True)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default=str(Path(__file__).resolve().parents[2]/'configs/simulation.yaml'))
     parser.add_argument('--workspace', default=str(Path(__file__).resolve().parents[2]),
@@ -185,7 +236,8 @@ def main():
     args = parser.parse_args()
     if args.interactive_ik and (args.action or args.prompt or args.task):
         parser.error('--interactive-ik cannot share input with a policy or action fixture')
-    if args.interactive_ik and not args.preflight and not os.environ.get('DISPLAY'):
+    if (args.interactive_ik and not args.preflight and sys.platform != 'darwin'
+            and not os.environ.get('DISPLAY')):
         parser.error('--interactive-ik needs a desktop DISPLAY; run from a desktop terminal')
     if args.action and args.prompt:
         parser.error('Choose an agent prompt or a controller fixture, not both')
@@ -221,7 +273,7 @@ def main():
     if task:
         scene = plugin.materialize_scene(task, args.seed, output/'scene.yaml')
         args.set += [f'interface.backend.scene={scene}']
-    os.environ.setdefault('MUJOCO_GL', 'egl')
+    os.environ.setdefault('MUJOCO_GL', 'glfw' if sys.platform == 'darwin' else 'egl')
     os.environ['HEXFELLOW_WORKSPACE'] = str(Path(args.workspace).expanduser().resolve())
     os.environ['HEXFELLOW_OUTPUT'] = str(output)
     os.environ['HEXFELLOW_TOPIC_PREFIX'] = 'hf_' + uuid.uuid4().hex[:12] + '_'
@@ -345,7 +397,10 @@ def main():
     watcher = mp.Process(target=supervise, name='run-supervisor', daemon=True)
     watcher.start()
     try:
-        manager.run_all()
+        if sys.platform == 'darwin' and args.interactive_ik:
+            run_with_main_thread_component(manager, manager._interface['viewer'])
+        else:
+            manager.run_all()
     finally:
         finished.set()
         watcher.join(2)

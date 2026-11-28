@@ -21,6 +21,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [project.optional-dependencies]
+leader = ["dynamixel-sdk==4.1.0", "pyserial==3.5"]
 sim = [
   "mujoco==3.10.0", "pin==2.7.0", "hpp-fcl==2.4.4", "pin-pink==4.3.0",
   "qpsolvers==4.12.0", "daqp==0.8.7", "pillow>=9", "opencv-python-headless==4.11.0.86",
