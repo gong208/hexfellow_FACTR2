@@ -4,6 +4,7 @@ These tools share this repository and its root `.venv` with the Hexfellow contro
 simulator and robot assets. Run the commands below from the repository root. They do
 not depend on a particular username, absolute checkout path or previous run output.
 
+The leader arm's model is done by [Reno Zhao](https://github.com/RenoZhao19/Hexfellow-Teleop-Leader-Arm-Design.git).
 ## Installation
 
 Follow the main README to install the simulation environment and native extension,
