@@ -33,8 +33,8 @@ class CommissioningTests(unittest.TestCase):
             reader.check(0, 0x84, 3)
 
     def test_raw_health_values_are_returned_without_filtering(self):
-        reader = Reader.__new__(Reader)
-        reader.group = Mock()
+        with patch('dynamixel_sdk.PortHandler'), patch('dynamixel_sdk.GroupSyncRead'):
+            reader = Reader('/unused', 1000000)
         reader.group.txRxPacket.return_value = 0
         reader.group.isAvailable.return_value = True
         values = {64: 1, 70: 4, 132: 9000, 144: 122, 146: 65}
@@ -46,6 +46,15 @@ class CommissioningTests(unittest.TestCase):
         reader.group.isAvailable.return_value = False
         with self.assertRaisesRegex(RuntimeError, 'Missing fresh data'):
             reader.sample()
+
+    def test_fast_sampling_reads_only_fresh_signed_positions(self):
+        with patch('dynamixel_sdk.PortHandler'), patch('dynamixel_sdk.GroupSyncRead') as group:
+            reader = Reader('/unused', 1000000, positions_only=True)
+        group.assert_called_once_with(reader.port, reader.packet, 132, 4)
+        reader.group.txRxPacket.return_value = 0
+        reader.group.getData.return_value = 0xffffffff
+        self.assertEqual(reader.sample()['motors'], [dict(id=i, position=-1) for i in range(1, 8)])
+        self.assertEqual(reader.group.getData.call_count, 7)
 
     def test_capture_does_not_invent_calibration(self):
         data = reference([sample(i/10) for i in range(10)], [])

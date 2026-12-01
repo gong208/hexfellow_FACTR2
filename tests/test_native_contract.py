@@ -116,6 +116,37 @@ def test_discontinuous_reference_and_physical_overspeed_are_rejected(metadata):
         seeded(metadata).accept(frame(metadata), measured)
 
 
+@pytest.mark.parametrize('joint,angle,rejection', [
+    (LEFT[0], .01, None),
+    (RIGHT[0], .01, 'Discontinuous'),
+    (LEFT[0], .5, None),
+])
+def test_sim_mirror_accepts_left_position_steps_including_pd_saturation(metadata, joint, angle, rejection):
+    contract = StreamContract(.1, .1, metadata=metadata, clock=lambda: 1.001, sim_leader_position=True)
+    contract.seed(sample())
+    value = frame(metadata)
+    value['command']['joint_positions'][joint] = angle
+    value['mit']['position'][(LEFT+RIGHT).index(joint)] = angle
+    if rejection:
+        with pytest.raises(ValueError, match=rejection):
+            contract.accept(value, sample())
+    else:
+        assert contract.accept(value, sample()).position[0] == angle
+
+
+def test_sim_mirror_still_rejects_excess_feedforward_and_right_pd_effort(metadata):
+    contract = StreamContract(.1, .1, metadata=metadata, clock=lambda: 1.001, sim_leader_position=True)
+    contract.seed(sample())
+    value = frame(metadata)
+    value['mit']['torque_ff'][4] = metadata['actuation_limits']['effort'][4] + 1.
+    with pytest.raises(ValueError, match='effort'):
+        contract.accept(value, sample())
+    measured = sample()
+    measured['joint_positions'][RIGHT[-1]] += .5
+    with pytest.raises(ValueError, match='effort'):
+        contract.accept(frame(metadata), measured)
+
+
 def test_nonpersistent_lift_uses_source_position_and_solved_velocity(metadata):
     import copy
     metadata = copy.deepcopy(metadata)

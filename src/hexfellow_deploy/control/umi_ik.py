@@ -73,6 +73,7 @@ class UMIPinkIK:
                               runtime_velocity_bounds=bounds,
                               runtime_effort_limits_nm=runtime_effort_limits_nm,
                               measured_pose_tracking=settings["measured_pose_tracking"])
+        self.leader_posture_gains = None
         self.indices = {n: self.core.model.joints[self.core.model.getJointId(n)].idx_q for n in JOINTS}
         if self.core.model.nq != len(JOINTS) or self.core.model.nv != len(JOINTS):
             raise RuntimeError("UMI model contains non-encoder coordinates")
@@ -167,6 +168,14 @@ class UMIPinkIK:
         self.target_sample_timestamp = sample_timestamp_s
         self.tracking_requested = True
 
+    def configure_left_leader_gain(self, gain_s_inv):
+        if (isinstance(gain_s_inv, bool) or not isinstance(gain_s_inv, (float, int))
+                or not np.isfinite(gain_s_inv) or gain_s_inv <= 0):
+            raise ValueError("Leader joint gain must be finite and positive")
+        gains = np.ones(self.core.model.nv)
+        gains[[self.indices[name] for name in LEFT]] = gain_s_inv
+        self.leader_posture_gains = gains
+
     def track_joints(self, joints, *, expires_s):
         """Full encoder-space target; uses the core joint objective, not TCP IK."""
         if set(joints) != set(JOINTS) or not all(np.isfinite(v) for v in joints.values()):
@@ -232,6 +241,7 @@ class UMIPinkIK:
                                 feedback_received=received, feedback_policy="strict",
                                 target_twists=self.target_twists,
                                 target_accelerations=self.target_accelerations,
+                                posture_gains=self.leader_posture_gains if self.joint_targets is not None else None,
                                 posture_target=None if self.joint_targets is None else self.vector(self.joint_targets))
         if not result.executable or result.diagnostics.fault:
             excess = [f'{name}={velocity[i]:.6f} (limit {self.core.model.velocityLimit[i]:.6f})'

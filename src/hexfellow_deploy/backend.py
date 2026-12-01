@@ -1,5 +1,5 @@
 """One DA actuator owner and IPC protocol for both physical and simulated devices."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from collections import deque
 import json
 import math
@@ -164,7 +164,17 @@ class BackendComponent(DABaseInterface):
     def __init__(self, name, frames, feedback, backend_status, control_status, measured,
                  plant_state, workspace, output, deployment_config, scene, backend='simulation',
                  execute=False, period_s=.004, command_timeout_s=.1, feedback_timeout_s=.1,
-                 submit_delay_s=0., time_budget=.003, receipts=None, startup_lift_m=None):
+                 submit_delay_s=0., time_budget=.003, receipts=None, startup_lift_m=None,
+                 sim_leader_position=False, sim_position_gains=None, left_gravity_compensation=True):
+        if sim_leader_position and (backend != 'simulation' or execute):
+            raise ValueError('Absolute leader position targets require the simulation backend')
+        if sim_position_gains is not None and not sim_leader_position:
+            raise ValueError('Position gains require simulation leader position mode')
+        self.sim_position_gains = sim_position_gains
+        if not left_gravity_compensation and not sim_leader_position:
+            raise ValueError('Zero left gravity feedforward requires simulation leader position mode')
+        self.left_gravity_compensation = left_gravity_compensation
+        self.sim_leader_position = sim_leader_position
         super().__init__(name, [frames,feedback,backend_status,control_status,measured,plant_state]
                          +([receipts] if receipts is not None else []), time_budget)
         self.receipts = receipts
@@ -198,11 +208,21 @@ class BackendComponent(DABaseInterface):
         output = Path(self.output)
         try:
             config,mapping,profile,metadata = deployment(root,self.config,execute=self.execute)
-            stream = StreamContract(self.command_timeout,self.feedback_timeout,metadata=metadata)
+            if self.sim_leader_position:
+                metadata['sim_leader_position'] = True
+                metadata['left_gravity_compensation'] = self.left_gravity_compensation
+                if self.sim_position_gains is not None:
+                    from .control.leader_position import left_position_servo
+                    servo = left_position_servo(profile.mit_servo, self.sim_position_gains)
+                    profile = replace(profile, mit_servo=servo)
+                    metadata['actuation_limits'].update(kp=list(servo.kp), kd=list(servo.kd))
+            stream = StreamContract(self.command_timeout, self.feedback_timeout, metadata=metadata,
+                                    sim_leader_position=self.sim_leader_position)
             if self.backend == 'simulation':
                 from .simulation import SimulationPlant
                 driver = SimulationPlant(root/self.scene, output, submit_delay_s=self.submit_delay,
                                          effort_limits=metadata['effort_limits_nm'], profile=profile,
+                                         left_gravity_compensation=self.left_gravity_compensation,
                                          lift_speed_limit_m_s=metadata['velocity_bounds']['maver_x4_asm_URDF_joint_1'])
             else:
                 from .native import NativeDriver

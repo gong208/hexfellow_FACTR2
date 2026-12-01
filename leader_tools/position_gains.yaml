@@ -1,0 +1,8 @@
+# Left arm, simulation position mode. Restart the simulation after editing.
+# Add J1 through J7 as needed. Omitted joints and gains use the motion profile.
+J4:
+  kp: 120
+  kd: 2.4375
+J5:
+  kp: 120
+  kd: 2.4375

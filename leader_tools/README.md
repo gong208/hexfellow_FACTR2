@@ -80,14 +80,49 @@ sample, and mapped `q_deg`. Only `q_deg` uses the saved reference and direction
 signs. `--read --help` lists the terminal reader's rate, duration, log and capture
 options. The old `read` and `reset` commands remain available for compatibility.
 
-`simulate` follows joint angles through dynamics: calibrated angles → joint-space
-targets → constrained references → MIT actuation → MuJoCo. End-effector poses are not
-control inputs, and Cartesian IK is not used. The right arm and lift retain their
-startup joint targets; the mobile base receives no motion commands.
+`simulate` drives MuJoCo through the MIT servo. Choose the reference source at launch:
+
+```bash
+bash scripts/leader.sh simulate --live --leader-mode qp
+bash scripts/leader.sh simulate --live --leader-mode position
+```
+
+Live simulation starts in ALIGN LEADER. Move the physical leader until all seven
+mapped angles are within 5 degrees of the saved starting pose for 0.3 seconds.
+The viewer and terminal show signed offsets from that pose. Following starts
+automatically. Space pauses and Enter resumes; Enter cannot skip startup alignment.
+
+The default `qp` mode generates constrained joint references. In `position`
+mode, the latest mapped left-arm angles become the MIT position targets on
+the next control tick and stay there until the next sample. Desired velocities
+are zero and gravity compensation uses measured joint positions by default.
+Pass `--no-gravity-compensation` with `--leader-mode position` to set the
+left arm's MIT feedforward torque to zero during tracking and HOLD.
+The right arm and lift continue to support their weight. Both modes
+keep the right arm and lift at their startup targets and hold the base stationary.
+Edit `leader_tools/position_gains.yaml` to tune left-arm MIT gains in position
+mode, then restart. Each entry names a joint (J1–J7) and sets kp, kd, or both.
+Omitted values come from the motion profile. Use `--position-gains PATH` to
+try a separate file. The resolved gains are saved in `backend_metadata.json`.
+
+The QP left-arm reference tracking gain defaults to 4 s⁻¹. To compare the previous
+response, run `bash scripts/leader.sh simulate --live --leader-joint-gain 1`.
+The gain applies to J1–J7 position error inside the constrained controller.
+Leader targets default to 100 Hz in `position` mode and 20 Hz in `qp` mode.
+Use `--leader-hz 20` or `--leader-hz 100` to compare the two rates in the same mode.
+Each run saves the gain as
+`interface.control.leader_joint_gain_s_inv` in `launch_config.yaml`.
 
 The window and terminal display each joint's target angle minus its measured angle.
-Press Space for HOLD, Enter to resume, or Q to quit. Velocity, acceleration, jerk,
-collision and MIT constraints remain active, so fast motion may produce tracking lag.
+Press Space for HOLD, Enter to resume, or Q to quit. In position mode, HOLD
+or input expiry latches the measured left-arm angles. Left position targets
+can step between samples, so QP reference velocity, acceleration, and jerk
+limits do not shape these steps. The actuator still checks joint range, measured
+speed, feedback freshness and feedforward effort. In position mode MuJoCo caps
+the mirrored arm's total output torque at the joint limit on each physics
+step, so the follower can lag during fast movements. The right arm and QP
+mode retain predicted-effort checks. The selected simulation profile disables QP
+self-collision avoidance. The run's `invocation.json` records the selected mode.
 
 ## Configuration and Git
 

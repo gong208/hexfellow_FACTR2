@@ -20,6 +20,28 @@ from preview_leader import load_mapping, ContinuousEncoderMapping, positions
 from read_leader import Reader, JOINTS
 
 
+class StartPoseGate:
+    tolerance_deg = 5.
+    dwell_s = .3
+
+    def __init__(self, reference_deg):
+        self.reference_deg = reference_deg
+        self.inside_since = None
+        self.last_sample = None
+
+    def check(self, angles, sample_time, paused):
+        offsets = [angle - ref for angle, ref in zip(angles, self.reference_deg)]
+        if self.last_sample is not None and sample_time - self.last_sample > .1:
+            self.inside_since = None
+        self.last_sample = sample_time
+        if paused or not all(abs(delta) <= self.tolerance_deg for delta in offsets):
+            self.inside_since = None
+        elif self.inside_since is None:
+            self.inside_since = sample_time
+        ready = self.inside_since is not None and sample_time - self.inside_since >= self.dwell_s
+        return offsets, ready
+
+
 class TargetMapper:
     def __init__(self, metadata, measured):
         robot = metadata['robot']
@@ -51,10 +73,12 @@ class TargetMapper:
 class LeaderSimInput(DABaseInterface):
     def __init__(self, name, plant_state, feedback, request, status, backend_status,
                  viewer_status, output, mapping, mode, replay=None, port='/dev/cu.usbserial-FTAAMPJG',
-                 headless=False, seconds=None, backend='simulation'):
+                 headless=False, seconds=None, backend='simulation', leader_hz=20):
         if backend != 'simulation':
             raise ValueError('Leader input is simulation-only')
-        super().__init__(name, [plant_state, feedback, request, status, backend_status, viewer_status], .05)
+        self.leader_hz = leader_hz
+        self.period_s = 1 / leader_hz
+        super().__init__(name, [plant_state, feedback, request, status, backend_status, viewer_status], self.period_s)
         self.source, self.feedback, self.request = plant_state, feedback, request
         self.control, self.backend_status, self.viewer_status = status, backend_status, viewer_status
         self.output, self.mapping = Path(output), Path(mapping)
@@ -97,6 +121,7 @@ class LeaderSimInput(DABaseInterface):
         if self.stopping:
             return
         mapper = TargetMapper(json.loads((self.output/'backend_metadata.json').read_text()), feed['measured'])
+        start_gate = StartPoseGate(config['reference_joint_deg']) if self.mode == 'live' else None
         reader = viewer = None
         events = queue.SimpleQueue()
         sequence = 0
@@ -123,14 +148,16 @@ class LeaderSimInput(DABaseInterface):
                     viewer.cam.azimuth = 235
                     viewer.cam.elevation = -10
             if self.mode == 'live':
-                reader = Reader(self.port, 1_000_000)
+                reader = Reader(self.port, 1_000_000, positions_only=self.leader_hz == 100)
             self._ready.value = True
             self.viewer_status.put(dict(phase='running'))
-            print('LEADER J1..J7 -> LEFT JOINT TARGETS -> constrained joint reference / MIT -> simulation', flush=True)
+            print('LEADER J1..J7 -> LEFT JOINT TARGETS -> MIT simulation', flush=True)
             print('Space: HOLD | Enter: resume | Q: quit. Leader is read-only.', flush=True)
             start = time.monotonic()
             index = 0
             next_print = 0
+            next_display = start
+            next_tick = start
             with (self.output/'leader_input.jsonl').open('x') as log:
                 while not self.stopping and (viewer is None or viewer.is_running()):
                     tick = time.monotonic()
@@ -148,7 +175,8 @@ class LeaderSimInput(DABaseInterface):
                             paused = False
                     counts = None
                     if reader:
-                        counts = positions(reader.sample())
+                        sample = reader.sample()
+                        counts = positions(sample)
                         degrees = encoder_mapping.update(counts)
                     elif samples:
                         while index+1 < len(samples) and samples[index+1]['monotonic_s']-samples[0]['monotonic_s'] <= elapsed:
@@ -176,22 +204,36 @@ class LeaderSimInput(DABaseInterface):
                         send('hold')
                         raise RuntimeError('Target rejected: '+state['request_error'])
                     sent = False
-                    if not paused:
+                    offsets = None
+                    ready = True
+                    if start_gate is not None:
+                        offsets, ready = start_gate.check(degrees, sample['monotonic_s'], paused)
+                    if not paused and ready:
                         sent = send('joint_target', joint_targets)
+                        if sent and start_gate is not None:
+                            start_gate = None
+                            print('Start pose matched. Following leader.', flush=True)
                     errors = mapper.errors(action, measured)
                     joint_errors = [q-math.degrees(measured['joint_positions'][n]) for n,q in zip(JOINTS,degrees)]
                     log.write(json.dumps(dict(elapsed_s=elapsed, counts=counts, leader_deg=degrees,
                         unwrapped_counts=encoder_mapping.unwrapped,
                         joint_targets_rad=joint_targets, joint_error_deg=joint_errors,
                         measured_left_deg=[math.degrees(measured['joint_positions'][n]) for n in JOINTS],
-                        errors=errors, paused=paused, sent=sent, request_id=sequence,
+                        errors=errors, paused=paused, waiting_for_start_pose=start_gate is not None,
+                        start_pose_error_deg=offsets, sent=sent, request_id=sequence,
                         controller_request_id=state.get('request_id'), request_error=state.get('request_error')))+'\n')
                     log.flush()
+                    phase = 'HOLD' if paused else 'FOLLOW'
+                    message = f"Joint error deg: {[round(v, 1) for v in joint_errors]}"
+                    if start_gate is not None:
+                        phase = 'HOLD' if paused else 'ALIGN LEADER'
+                        message = (f"Leader minus start (deg), J1-J7: {[round(v, 1) for v in offsets]}\n"
+                                   f"Hold all within +/-{start_gate.tolerance_deg:g} deg for {start_gate.dwell_s:g} s")
                     if tick >= next_print:
-                        print(f"{'HOLD' if paused else 'JOINT FOLLOW'} error_deg J1..J7: "
-                              f"{[round(v,2) for v in joint_errors]}", flush=True)
+                        print(f"{phase} | {message}", flush=True)
                         next_print = tick+1
-                    if viewer:
+                    if viewer and tick >= next_display:
+                        next_display = tick + .05
                         snapshot = self.source.get()
                         if snapshot:
                             with viewer.lock():
@@ -206,10 +248,14 @@ class LeaderSimInput(DABaseInterface):
                                 viewer.perturb.active = 0
                             viewer.sync(state_only=True)
                         viewer.set_texts([(mujoco.mjtFontScale.mjFONTSCALE_100,
-                            mujoco.mjtGridPos.mjGRID_TOPLEFT, 'LEFT LEADER | SIMULATION | '+('HOLD' if paused else 'FOLLOW'),
-                            f"Joint error deg: {[round(v,1) for v in joint_errors]}\n"
+                            mujoco.mjtGridPos.mjGRID_TOPLEFT, 'LEFT LEADER | SIMULATION | '+phase,
+                            f"{message}\n"
                             'Space: HOLD | Enter: resume | Q: quit\nJ1..J7 angle targets; robot: measured dynamics')])
-                    time.sleep(max(0, tick+.05-time.monotonic()))
+                    next_tick += self.period_s
+                    now = time.monotonic()
+                    if next_tick < now:
+                        next_tick = now
+                    time.sleep(max(0, next_tick - now))
         except Exception as exc:
             failure = str(exc)
             print('Leader input stopped: '+failure, flush=True)

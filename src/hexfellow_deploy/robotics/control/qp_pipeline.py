@@ -58,6 +58,7 @@ def assemble_problem(
     posture_velocity=None,
     task_configuration=None,
     task_objectives=None,
+    posture_gains=None,
 ):
     model = configuration.model
     warnings = []
@@ -79,9 +80,11 @@ def assemble_problem(
             problem.P = problem.P + hessian
             problem.q = problem.q + linear
     if posture_target is not None:
-        # Unit-gain posture error (1/s) plus the continuous waypoint
-        # velocity. Pink's optimization variable is displacement.
-        desired = dt * (posture_velocity + pin.difference(model, configuration.q, posture_target))
+        # Pink solves for displacement. Scale position error before adding waypoint velocity.
+        error = pin.difference(model, configuration.q, posture_target)
+        if posture_gains is not None:
+            error *= posture_gains
+        desired = dt * (posture_velocity + error)
         problem = qpsolvers.Problem(
             P=np.eye(model.nv),
             q=-desired,

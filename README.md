@@ -30,10 +30,17 @@ Install the optional dependencies into the existing simulation environment:
 uv pip install --python .venv/bin/python --no-build-isolation -e '.[sim,dev,leader]'
 bash scripts/leader.sh preview --live --reset             # Capture your own stationary reference; read-only motors
 bash scripts/leader.sh preview --live    # Kinematic mapping check
-bash scripts/leader.sh simulate --live   # J1–J7 joint targets through MIT dynamics, no Cartesian IK
+bash scripts/leader.sh simulate --live --leader-mode position   # 100 Hz leader targets
 ```
 
-Run these commands separately. See [leader_tools/README.md](leader_tools/README.md) for
+Run these commands separately. **Align the leader before following.** When the
+viewer shows `ALIGN LEADER`, move the physical arm back to its saved reference
+pose. The viewer and terminal show each mapped joint's signed offset from that
+pose in degrees. Once J1–J7 are all within ±5° for 0.3 seconds continuously,
+the simulator switches to `FOLLOW` automatically. This startup check applies to
+both `position` and `qp` modes.
+
+See [leader_tools/README.md](leader_tools/README.md) for
 port selection, calibration, pause/resume and offline tests. Current calibration lives
 in ignored `configs/local/leader_arm/`; portable examples are tracked under `leader_tools/examples/`.
 Runtime output goes to ignored `runs/leader_arm/`. The leader reader opens only the

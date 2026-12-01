@@ -13,14 +13,19 @@ from .timing import CycleBudget
 from .workspace import activate, build_shared_executor
 
 
+DEFAULT_LEADER_JOINT_GAIN_S_INV = 4.0
+
+
 class ControlComponent(DABaseInterface):
     def __init__(self, name, request, status, frames, feedback, backend_status, workspace,
                  output, period_s, time_budget, health_timeout_s=.1, startup_carry=False,
-                 inject_every=0, inject_delay_s=0., receipts=None, interactive_hardware=False, leader_joint_control=False):
+                 inject_every=0, inject_delay_s=0., receipts=None, interactive_hardware=False, leader_joint_control=False,
+                 leader_joint_gain_s_inv=DEFAULT_LEADER_JOINT_GAIN_S_INV):
         super().__init__(name, [request, status, frames, feedback, backend_status]
                          +([receipts] if receipts is not None else []), time_budget)
         self.interactive_hardware = interactive_hardware
         self.leader_joint_control = leader_joint_control
+        self.leader_joint_gain_s_inv = leader_joint_gain_s_inv
         if leader_joint_control and interactive_hardware:
             raise ValueError("Leader joint input is simulation-only")
         self.receipts = receipts
@@ -89,6 +94,11 @@ class ControlComponent(DABaseInterface):
             if self.leader_joint_control and (self.backend_status.get() or {}).get("backend") != "simulation":
                 raise ValueError("Leader joint input is simulation-only")
             executor = build_shared_executor(plant.metadata, self.period)
+            mirror = plant.metadata.get('sim_leader_position', False)
+            if mirror and (not self.leader_joint_control or self.startup_carry):
+                raise ValueError("Absolute position mirroring requires a dedicated simulation leader session")
+            if self.leader_joint_control and not mirror:
+                executor.ik.configure_left_leader_gain(self.leader_joint_gain_s_inv)
             from .manual_tcp import ManualTCPControl
             manual = ManualTCPControl(executor, self.period) if self.interactive_hardware else None
             executor.ik.control_clock = time.monotonic
@@ -98,6 +108,19 @@ class ControlComponent(DABaseInterface):
             self.status.put(state, timeout=.01)
             seed = plant.wait_ready(lambda: self.stopping)
             executor.ik.initialize_reference(seed,stationary_reference=True)
+            def generate_reference(measured):
+                command, diagnostic = executor.tick(measured)
+                result = executor.ik.last_result
+                velocity = {n:float(result.velocity[i]) for n,i in executor.ik.indices.items()}
+                return command, diagnostic, result.mit, velocity
+
+            if mirror:
+                from .control.leader_position import SimLeaderPosition
+                limits = plant.metadata['actuation_limits']
+                generate_reference = SimLeaderPosition(
+                    executor.ik, kp=limits['kp'], kd=limits['kd'],
+                    left_gravity_compensation=plant.metadata.get('left_gravity_compensation', True)).tick
+                executor.ik.report['actuation'] = 'Absolute leader position -> simulated MIT servo'
             if self.startup_carry:
                 executor.start_carry(load_ik_pose(DEFAULT_STARTUP_POSE), plant.read())
             self._ready.value = True
@@ -124,6 +147,8 @@ class ControlComponent(DABaseInterface):
                 if request is not None and request["id"] != last_request and not final_hold:
                     last_request = request["id"]
                     try:
+                        if mirror and request['operation'] not in ('joint_target', 'hold', 'final_hold'):
+                            raise ValueError("Absolute leader mode accepts only joint targets and HOLD")
                         if manual is not None:
                             manual.receive(request, measured, time.monotonic())
                             if request['operation'] == 'final_hold':
@@ -183,8 +208,8 @@ class ControlComponent(DABaseInterface):
                 if manual is not None:
                     manual.step(measured, plant.created_s)
                     state = dict(state, manual_tcp=manual.report())
-                generated = owner.generate(lambda: executor.tick(measured))
-                sequence, (command, diagnostic) = generated
+                sequence, (command, diagnostic, mit, reference_velocity) = owner.generate(
+                    lambda: generate_reference(measured))
                 if manual is not None:
                     diagnostic = dict(diagnostic, mode="manual_tcp" if manual.deadline is not None else "hold",
                                       manual_tcp=manual.report())
@@ -194,8 +219,7 @@ class ControlComponent(DABaseInterface):
                     state = dict(state, phase='waiting_for_publication', publication_retries=retries)
                     if retries == 1:
                         logger.warning('Reference shared memory busy; retrying pending sequence %s', sequence)
-                publication = plant.submit(sequence, command, executor.ik.last_result.mit,
-                             {n:float(executor.ik.last_result.velocity[i]) for n,i in executor.ik.indices.items()},
+                publication = plant.submit(sequence, command, mit, reference_velocity,
                              timeout_s=self.health_timeout, stopped=lambda: self.stopping,
                              on_wait=publication_wait)
                 pending_since = time.monotonic()
@@ -210,8 +234,7 @@ class ControlComponent(DABaseInterface):
                     rows.put_nowait(dict(sequence=sequence, started_s=started, solved_s=solved,
                         submitted_s=pending_since, timing=timing, publication=publication, measured=measured,
                         reference=command, diagnostic=diagnostic, request_id=last_request,
-                        mit=encode_mit(executor.ik.last_result.mit),
-                        reference_velocity={n:float(executor.ik.last_result.velocity[i]) for n,i in executor.ik.indices.items()},
+                        mit=encode_mit(mit), reference_velocity=reference_velocity,
                         source_received=plant.received_for(measured),
                         active_tcp_targets={side: dict(position_m=pose.translation.tolist(), rotation=pose.rotation.tolist())
                             for side,pose in manual.targets.items()} if manual is not None and manual.targets is not None

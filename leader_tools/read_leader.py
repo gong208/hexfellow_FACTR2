@@ -25,22 +25,36 @@ def signed(value, bits):
 
 
 class Reader:
-    def __init__(self, device, baud):
+    def __init__(self, device, baud, *, positions_only=False):
         from dynamixel_sdk import PortHandler, PacketHandler, GroupSyncRead
         self.port = PortHandler(device)
         self.packet = PacketHandler(2.0)
+        self.positions_only = positions_only
+        self.low_latency = False
         try:
             if not self.port.openPort() or not self.port.setBaudRate(baud):
                 raise RuntimeError(f"Cannot open {device} at {baud}; disconnect Wizard first.")
             # pyserial POSIX advisory exclusive lock; other software must cooperate.
             self.port.ser.exclusive = True
-            self.group = GroupSyncRead(self.port, self.packet, 64, 83)
+            # This Mac FTDI adapter buffers short replies for 16 ms by default.
+            if positions_only and sys.platform == 'darwin' and Path(device).name == 'cu.usbserial-FTAAMPJG':
+                self._set_receive_latency(1)
+                self.low_latency = True
+            self.start, self.length = (132, 4) if positions_only else (64, 83)
+            self.group = GroupSyncRead(self.port, self.packet, self.start, self.length)
             for motor in IDS:
                 if not self.group.addParam(motor):
                     raise RuntimeError(f"Cannot add ID {motor}")
+            if self.low_latency:
+                # The first reads after opening can time out. Establish a fresh
+                # sample before handing control to the live simulation loop.
+                deadline = time.monotonic() + 1.
+                while self.group.txRxPacket() != 0:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"No encoder response during startup on {device}")
         except BaseException:
             if self.port.ser is not None:
-                self.port.closePort()
+                self.close()
             raise
 
     def check(self, result, error, motor):
@@ -73,17 +87,31 @@ class Reader:
             raise RuntimeError(self.packet.getTxRxResult(result))
         rows = []
         for motor in IDS:
-            if not self.group.isAvailable(motor, 64, 83):
+            if not self.group.isAvailable(motor, self.start, self.length):
                 raise RuntimeError(f"Missing fresh data for ID {motor}")
             get = lambda addr, size: self.group.getData(motor, addr, size)
+            if self.positions_only:
+                rows.append(dict(id=motor, position=signed(get(132, 4), 32)))
+                continue
             rows.append(dict(id=motor, torque=get(64, 1), error=get(70, 1),
                 position=signed(get(132, 4), 32), voltage_v=get(144, 2)/10,
                 temperature_c=get(146, 1)))
         return dict(monotonic_s=time.monotonic(), read_duration_s=time.monotonic()-start,
                     motors=rows)
 
+    def _set_receive_latency(self, value):
+        import fcntl
+        import struct
+        # macOS IOSSDATALAT = _IOW('T', 0, unsigned long).
+        fcntl.ioctl(self.port.ser.fileno(), 0x80085400, struct.pack('@L', value))
+
     def close(self):
-        self.port.closePort()
+        try:
+            if self.low_latency:
+                self._set_receive_latency(16)
+                self.low_latency = False
+        finally:
+            self.port.closePort()
 
 
 def reference(samples, inventory):

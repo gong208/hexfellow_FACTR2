@@ -42,6 +42,8 @@ def supervise(topics, finished, parent, output):
 
 
 def main():
+    from hexfellow_deploy.components import DEFAULT_LEADER_JOINT_GAIN_S_INV
+
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--live', action='store_true')
@@ -49,10 +51,27 @@ def main():
     group.add_argument('--replay', type=Path)
     parser.add_argument('--headless', action='store_true')
     parser.add_argument('--seconds', type=float)
+    parser.add_argument('--leader-mode', choices=('qp', 'position'), default='qp',
+                        help='Constrained QP or absolute MIT position targets (default: %(default)s)')
+    parser.add_argument('--no-gravity-compensation', action='store_true',
+                        help='Use zero MIT feedforward on the simulated left arm in position mode')
+    parser.add_argument('--position-gains', type=Path,
+                        help='Left joint MIT gains YAML (position mode default: leader_tools/position_gains.yaml)')
+    parser.add_argument('--leader-hz', type=int, choices=(20, 100),
+                        help='Leader target rate (default: position 100 Hz, qp 20 Hz)')
+    parser.add_argument('--leader-joint-gain', type=float, default=DEFAULT_LEADER_JOINT_GAIN_S_INV,
+                        help='QP left-arm tracking gain in 1/s (default: %(default)s)')
     parser.add_argument('--port', default='/dev/cu.usbserial-FTAAMPJG')
     parser.add_argument('--mapping', type=Path, default=DEFAULT_MAPPING)
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
+    if args.no_gravity_compensation and args.leader_mode != 'position':
+        parser.error('--no-gravity-compensation requires --leader-mode position')
+    if args.position_gains and args.leader_mode != 'position':
+        parser.error('--position-gains requires --leader-mode position')
+    leader_hz = args.leader_hz or (100 if args.leader_mode == 'position' else 20)
+    if not math.isfinite(args.leader_joint_gain) or args.leader_joint_gain <= 0:
+        parser.error('--leader-joint-gain must be finite and positive')
     if args.seconds is not None and (not math.isfinite(args.seconds) or args.seconds <= 0):
         parser.error('--seconds must be positive')
     if args.live and args.headless:
@@ -94,10 +113,16 @@ def main():
     cfg = OmegaConf.load(DEPLOY/'configs/simulation.yaml')
     cfg.interface.backend.backend = 'simulation'
     cfg.interface.backend.execute = False
+    cfg.interface.backend.sim_leader_position = args.leader_mode == 'position'
+    if args.leader_mode == 'position':
+        cfg.interface.backend.left_gravity_compensation = not args.no_gravity_compensation
+        gain_file = args.position_gains or HERE/'position_gains.yaml'
+        cfg.interface.backend.sim_position_gains = yaml.safe_load(gain_file.read_text())
     cfg.interface.backend.scene = str(scene_path)
     cfg.interface.backend.startup_lift_m = None
     cfg.interface.control.startup_carry = False
     cfg.interface.control.leader_joint_control = True
+    cfg.interface.control.leader_joint_gain_s_inv = args.leader_joint_gain
     del cfg.interface.dashboard
     cfg.topics.viewer_status = dict(_target_='hexfellow_deploy.topics.JsonTopic', prefix='${topic_prefix}')
     mode = 'live' if args.live else 'replay' if args.replay else 'demo'
@@ -105,13 +130,14 @@ def main():
         plant_state='${topic:plant_state}', feedback='${topic:feedback}', request='${topic:request}',
         status='${topic:status}', backend_status='${topic:backend_status}', viewer_status='${topic:viewer_status}',
         output='${output}', mapping=str(args.mapping), mode=mode, replay=str(args.replay) if args.replay else None,
-        port=args.port, headless=args.headless, seconds=args.seconds, backend='simulation')
+        port=args.port, leader_hz=leader_hz, headless=args.headless, seconds=args.seconds, backend='simulation')
     config_path = output/'launch_config.yaml'
     OmegaConf.save(cfg, config_path)
     _, topics, manager = build(config_path, camera=False)
     (output/'invocation.json').write_text(json.dumps(dict(mode=mode, serial_opened=bool(args.live),
-        backend='simulation', hardware_execution=False, output=str(output), seconds=args.seconds), indent=2))
-    print('Run output: '+str(output), flush=True)
+        backend='simulation', hardware_execution=False, leader_mode=args.leader_mode, leader_hz=leader_hz,
+        output=str(output), seconds=args.seconds), indent=2))
+    print(f'Leader mode: {args.leader_mode} | Leader targets: {leader_hz} Hz | Run output: {output}', flush=True)
     finished = mp.Event()
     watcher = mp.Process(target=supervise, args=(topics, finished, os.getpid(), output), daemon=True)
     watcher.start()

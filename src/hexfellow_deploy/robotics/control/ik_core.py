@@ -3006,6 +3006,7 @@ class PinkIKCore:
         target_accelerations: Mapping[str, np.ndarray] | None = None,
         posture_target: np.ndarray | None = None,
         posture_velocity: np.ndarray | None = None,
+        posture_gains: np.ndarray | None = None,
         feedback_received: Mapping[str, float] | None = None,
         feedback_policy: str = "theta-80ms-first-trial",
         control_phase: str = "tracking",
@@ -3030,6 +3031,10 @@ class PinkIKCore:
             dt, self.config.control_dt, atol=1e-12, rtol=0.0
         ):
             raise ValueError("profile-bound IK timestep must match the motion profile")
+        if posture_gains is not None:
+            if (posture_target is None or np.shape(posture_gains) != (self.model.nv,)
+                    or not np.isfinite(posture_gains).all() or np.any(posture_gains <= 0)):
+                raise ValueError("Posture gains require a target and one finite positive gain per velocity axis")
         if posture_velocity is not None and posture_target is None:
             raise ValueError("posture_velocity requires posture_target")
         if posture_target is not None:
@@ -3633,7 +3638,7 @@ class PinkIKCore:
                 [*self.limits, *measured_collision_limits, *phase_limits], self.barriers, lock_rows,
                 boundary_limits if directional_boundaries else [], posture_target, posture_velocity,
                 task_configuration=task_configuration if self._measured_tracking_active else None,
-                task_objectives=measured_objectives)
+                task_objectives=measured_objectives, posture_gains=posture_gains)
             if self.following_governor is not None:
                 if control_phase == 'tracking' and not self._stop_requested and cycle_recovery_reason is None:
                     arm_start = self._base_dofs + 1
