@@ -124,6 +124,38 @@ step, so the follower can lag during fast movements. The right arm and QP
 mode retain predicted-effort checks. The selected simulation profile disables QP
 self-collision avoidance. The run's `invocation.json` records the selected mode.
 
+### Recording NEXT training data
+
+Add `--record-next` to any `simulate` run to log free-motion samples for
+[FACTR 2 NEXT](https://github.com/philiphan0109/factr2_next):
+
+```bash
+uv pip install --python .venv/bin/python -e '.[next]'     # h5py, once
+bash scripts/leader.sh simulate --live --leader-mode position --record-next
+.venv/bin/python -m hexfellow_deploy.next_export runs/leader_arm/sim_left_* -o data/free_motion.h5 --arms left
+```
+
+The backend writes `next_samples.f64` and `next_samples.json` in the run directory:
+one row per feedback sample (about 250 Hz) with measured q, q̇ and joint torque for
+both arms, plus the MIT command (position, velocity, feedforward, kp, kd) that was
+active when the sample was read. In simulation the torque is MuJoCo's arm actuator
+force; on hardware it is the SDK motor-status `eff`, mapped to model joint order and
+sign. Recording is off by default and never feeds back into control; other launchers
+enable it with `--set interface.backend.record_next=true`.
+
+`next_export` resamples to 100 Hz by holding the latest sample at each tick, splits
+episodes at feedback gaps over 25 ms or samples without torque, and writes the
+factr2_next H5 layout (`ep_0000/left_joint_pos/data`, `.../timestamps`, ...). It prints
+the per-joint range and peak speed of each episode so coverage can be checked, and the
+`train.yaml` data section to use (`arm_mode: both`, `arms: [left]`). For a usable model,
+FACTR 2 collects about 10 minutes: each joint across its range, then multi-joint
+motion, both slow and fast.
+
+"Active" means the latest command handed to the driver before the sample was read,
+as factr2_next's own recorder pairs each observation with the latest command. In
+simulation a sample can land between that hand-off and the next physics step; in a
+12 s test this affected 1 of 3004 rows.
+
 ## Configuration and Git
 
 - `leader_tools/examples/`: tracked example configurations. Encoder reference counts

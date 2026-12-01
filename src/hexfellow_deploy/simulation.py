@@ -178,8 +178,11 @@ class SimulationPlant:
     def _capture(self):
         measured = self.sensor.read(self.data.sensordata, self.clock())
         # Plant coordinates go only to the renderer, never the policy topic.
+        # effort_nm is the arm motor torque at this state (LEFT+RIGHT), the
+        # simulated counterpart of SDK "eff"; only the NEXT sample log reads it.
         self.snapshot = dict(measured=measured, received={n: measured["timestamp_s"] for n in ("left","right","theta","base")}, sim_s=float(self.data.time),
-                             qpos=self.data.qpos.tolist(), qvel=self.data.qvel.tolist())
+                             qpos=self.data.qpos.tolist(), qvel=self.data.qvel.tolist(),
+                             effort_nm=self.data.actuator_force[self.arm_ids].tolist())
 
     def _cycle(self):
         pending = self.pending

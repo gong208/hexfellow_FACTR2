@@ -111,6 +111,9 @@ interface:
     # Public task launchers select 0.30 m; low-level HOLD tools preserve height.
     startup_lift_m: null
     submit_delay_s: 0.0
+    # true writes next_samples.f64/.json (q, qd, torque, active MIT command per
+    # feedback sample) for NEXT training; export with hexfellow_deploy.next_export.
+    record_next: false
     command_timeout_s: 0.1
     feedback_timeout_s: ${timing.feedback_health_timeout_s}
     frames: ${topic:frames}

@@ -165,7 +165,12 @@ class BackendComponent(DABaseInterface):
                  plant_state, workspace, output, deployment_config, scene, backend='simulation',
                  execute=False, period_s=.004, command_timeout_s=.1, feedback_timeout_s=.1,
                  submit_delay_s=0., time_budget=.003, receipts=None, startup_lift_m=None,
-                 sim_leader_position=False, sim_position_gains=None, left_gravity_compensation=True):
+                 sim_leader_position=False, sim_position_gains=None, left_gravity_compensation=True,
+                 record_next=False):
+        if type(record_next) is not bool:
+            raise ValueError('record_next must be true or false')
+        # Opt-in NEXT free-motion samples (next_log.py); write-only, never fed back.
+        self.record_next = record_next
         if sim_leader_position and (backend != 'simulation' or execute):
             raise ValueError('Absolute leader position targets require the simulation backend')
         if sim_position_gains is not None and not sim_leader_position:
@@ -200,6 +205,7 @@ class BackendComponent(DABaseInterface):
     def run(self):
         root = activate(self.workspace)
         driver = None
+        next_log = None
         native_diagnostic = None
         feedback_timing = deque(maxlen=512)
         pending = None
@@ -267,6 +273,10 @@ class BackendComponent(DABaseInterface):
             state.pop('metadata',None)
             state.update(phase='running',reference_seed=seed['measured'])
             self.status.put(state, timeout=.01)
+            if self.record_next:
+                from .next_log import NextSampleLog, active_command
+                next_log = NextSampleLog(output, backend=self.backend)
+            active_mit, active_sequence = None, -1
             self._ready.value = True
             pending = None
             first_until = time.monotonic()+1.
@@ -278,6 +288,10 @@ class BackendComponent(DABaseInterface):
                 snapshot = driver.snapshot
                 driver.check()
                 measured = snapshot['measured']
+                if next_log is not None:
+                    # Recorded before any new frame is accepted below, so the row
+                    # pairs this sample with the command active when it was read.
+                    next_log.record(measured, snapshot.get('effort_nm'), active_mit, active_sequence)
                 feedback_sequence += 1
                 published_s = time.monotonic()
                 published = self.feedback.put(dict(measured=measured, received=snapshot['received'],
@@ -306,6 +320,8 @@ class BackendComponent(DABaseInterface):
                     mit = stream.accept(frame,measured)
                     driver.submit(frame['sequence'],frame['command'],mit,
                                   created_s=frame['created_s'],received=frame['received'],measured=frame['measured'],reference_velocity=frame['reference_velocity'])
+                    if next_log is not None:
+                        active_mit, active_sequence = active_command(mit), frame['sequence']
                     pending = frame['sequence']
                     state['latest_sequence'] = pending
                     state.pop('reference_seed',None)
@@ -346,6 +362,11 @@ class BackendComponent(DABaseInterface):
                     driver.close()
                 except Exception as error:
                     state['shutdown_error'] = f'{type(error).__name__}: {error}'
+            if next_log is not None:
+                try:
+                    state['next_samples'] = next_log.close()
+                except Exception as error:
+                    state['next_samples_error'] = f'{type(error).__name__}: {error}'
             if native_diagnostic is not None:
                 try:
                     native_diagnostic['feedback_publications'] = list(feedback_timing)

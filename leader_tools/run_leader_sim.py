@@ -61,6 +61,8 @@ def main():
                         help='Leader target rate (default: position 100 Hz, qp 20 Hz)')
     parser.add_argument('--leader-joint-gain', type=float, default=DEFAULT_LEADER_JOINT_GAIN_S_INV,
                         help='QP left-arm tracking gain in 1/s (default: %(default)s)')
+    parser.add_argument('--record-next', action='store_true',
+                        help='Record NEXT free-motion samples (q, qd, torque, active command) in the run output')
     parser.add_argument('--port', default='/dev/cu.usbserial-FTAAMPJG')
     parser.add_argument('--mapping', type=Path, default=DEFAULT_MAPPING)
     parser.add_argument('--output', type=Path)
@@ -119,6 +121,7 @@ def main():
         gain_file = args.position_gains or HERE/'position_gains.yaml'
         cfg.interface.backend.sim_position_gains = yaml.safe_load(gain_file.read_text())
     cfg.interface.backend.scene = str(scene_path)
+    cfg.interface.backend.record_next = args.record_next
     cfg.interface.backend.startup_lift_m = None
     cfg.interface.control.startup_carry = False
     cfg.interface.control.leader_joint_control = True
@@ -136,7 +139,7 @@ def main():
     _, topics, manager = build(config_path, camera=False)
     (output/'invocation.json').write_text(json.dumps(dict(mode=mode, serial_opened=bool(args.live),
         backend='simulation', hardware_execution=False, leader_mode=args.leader_mode, leader_hz=leader_hz,
-        output=str(output), seconds=args.seconds), indent=2))
+        output=str(output), seconds=args.seconds, record_next=args.record_next), indent=2))
     print(f'Leader mode: {args.leader_mode} | Leader targets: {leader_hz} Hz | Run output: {output}', flush=True)
     finished = mp.Event()
     watcher = mp.Process(target=supervise, args=(topics, finished, os.getpid(), output), daemon=True)
@@ -169,6 +172,8 @@ def main():
     summary = dict(status='error' if errors else 'closed', faults=errors,
         generated=control.get('generated'), accepted=control.get('accepted'), backend='simulation',
         hardware_execution=False, termination=termination)
+    if args.record_next:
+        summary['next_samples'] = backend.get('next_samples') or backend.get('next_samples_error')
     (output/'run.json').write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary), flush=True)
     return int(bool(errors))

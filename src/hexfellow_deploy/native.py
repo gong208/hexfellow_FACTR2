@@ -324,6 +324,18 @@ class StreamEndpoint(MobileEndpoint):
                 wake()
 
 
+def arm_effort_nm(state):
+    """Measured arm torque in model order (LEFT+RIGHT), or None if the SDK omitted it.
+
+    effort_model_nm comes from the same SDK motor-status message as pos/vel and is
+    already mapped to model joint order and sign (WholeBodyMapping.arm_effort).
+    """
+    rows = [state.health[side].get('effort_model_nm') for side in ('left', 'right')]
+    if any(row is None for row in rows):
+        return None
+    return [float(x) for row in rows for x in row]
+
+
 class NativeDriver:
     def __init__(self,mapping,profile,config,*,timeout_s,startup_lift_m=None):
         from functools import partial
@@ -343,7 +355,7 @@ class NativeDriver:
         hands = self.endpoint.hand_feedback()
         self.state = state
         return dict(measured=sensor_packet(state,hands,self.endpoint.grippers),
-                    received=dict(state.received), timing=state.timing)
+                    received=dict(state.received), timing=state.timing, effort_nm=arm_effort_nm(state))
 
     def check(self):
         for name, gate in self.endpoint.direct_gates.items():
