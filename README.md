@@ -41,7 +41,8 @@ the simulator switches to `FOLLOW` automatically. This startup check applies to
 both `position` and `qp` modes.
 
 See [leader_tools/README.md](leader_tools/README.md) for
-port selection, calibration, pause/resume and offline tests. Add `--record-next` to
+port selection, calibration, pause/resume and offline tests. Add `--arms both` to follow
+both leader arms ([right arm setup](leader_tools/README.md#right-arm-and-two-arm-following)). Add `--record-next` to
 log NEXT training samples and export them with `python -m hexfellow_deploy.next_export`
 ([details](leader_tools/README.md#recording-next-training-data)). Current calibration lives
 in ignored `configs/local/leader_arm/`; portable examples are tracked under `leader_tools/examples/`.

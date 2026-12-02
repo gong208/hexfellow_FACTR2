@@ -99,13 +99,17 @@ class PoseExecutor:
         self.last_progress_s = measured["timestamp_s"]
 
     def submit_left_joints(self, values, measured, *, expires_s):
-        """Leader joint target with right arm and lift anchored to startup encoders."""
+        self.submit_leader_joints(values, measured, expires_s=expires_s, arms=('left',))
+
+    def submit_leader_joints(self, values, measured, *, expires_s, arms):
+        """Leader joint target; non-leader arms and the lift stay anchored to startup encoders."""
         validate_sensor_packet(measured)
         if self.startup is not None or self.manual_base_command is not None:
             raise ValueError('Joint input cannot share startup or manual-base ownership')
-        from ..robot.joints import LEFT
-        if set(values) != set(LEFT):
-            raise ValueError('Leader target requires exactly left J1..J7')
+        from ..robot.joints import leader_arm_joints
+        names = leader_arm_joints(arms)
+        if set(values) != set(names):
+            raise ValueError(f"Leader target requires exactly J1..J7 of: {', '.join(arms)}")
         target = dict(self.ik.joint_hold_reference)
         target.update(values)
         self.ik.track_joints(target, expires_s=expires_s)

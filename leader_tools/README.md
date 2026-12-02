@@ -1,4 +1,4 @@
-# Left leader arm tools
+# Leader arm tools (left, right or both)
 
 These tools share this repository and its root `.venv` with the Hexfellow controller,
 simulator and robot assets. Run the commands below from the repository root. They do
@@ -56,6 +56,37 @@ model reference angles `[90,90,90,0,0,0,0]` degrees, retaining direction signs
 `[+1,+1,-1,+1,-1,-1,+1]`. It does not move the arm or change motor registers.
 Preview and simulation share the saved mapping; restart an already running
 simulation to load the new reference. Check pose alignment visually after resetting.
+
+### Right arm and two-arm following
+
+Each arm has its own mapping and reference in `configs/local/leader_arm/`
+(`left_mapping_draft.json`, `right_mapping_draft.json`). The right arm uses servo IDs
+11–17 for J1–J7 (IDs 8 and 18 are the grip triggers and are not read). Both arms can
+share one U2D2 bus; if the right arm has its own U2D2, pass `--right-port`.
+
+```bash
+# 1. Right arm only: check every joint direction, then capture its reference.
+bash scripts/leader.sh preview --side right --live --reset
+# 2. Follow both arms in the dynamics simulator (position mode, as for the left).
+bash scripts/leader.sh simulate --live --arms both --leader-mode position
+# Offline check without a serial port: both J4s bend 15 degrees and return.
+bash scripts/leader.sh simulate --demo --headless --arms both --leader-mode position
+```
+
+The right reference pose is the mirror image of the left one:
+`[-90,90,-90,0,0,0,0]` degrees. In the Hexfellow URDF, right joint angles
+`(-,+,-,+,-,+,-) × left` give the exact mirror image of a left configuration;
+`test_bimanual.py` checks this with forward kinematics. The example right signs
+`[+1,-1,-1,-1,-1,+1,+1]` are **derived, not measured**: they assume each right servo
+is the CAD's rotated (not mirrored) copy of the left one. Before following, move one
+right joint at a time in the preview and confirm that the model moves the same way. If
+a joint moves backwards, flip its sign in `right_mapping_draft.json` and restart.
+
+With `--arms both`, the start-pose gate requires all 14 joints within ±5° of their
+references at the same time. The terminal lists the joints still outside the window
+as `LJ4 +12`, `RJ2 -7` and so on. Position gains from `position_gains.yaml` and
+`--no-gravity-compensation` apply to each followed arm. The arm that is not followed
+stays at its startup pose, as the right arm does in a left-only session.
 
 ### Physical left-arm reference example
 

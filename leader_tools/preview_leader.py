@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Left-arm preview with raw reading and software reference capture.
+"""Single-arm (left or right) preview with raw reading and software reference capture.
 
 Serial access is read-only with --live, --reset or --read.
 
@@ -17,20 +17,31 @@ import sys
 import tempfile
 import time
 
+from arms import DEFAULT_IDS, ROBOT_JOINTS, SIDES, WRIST_LINKS
 from read_leader import Reader, JOINTS, reference
 
-from paths import HERE, ROOT, RUNS, DEFAULT_MAPPING, ensure_local_mapping, require_captured_reference
+from paths import HERE, ROOT, RUNS, DEFAULT_MAPPING, DEFAULT_MAPPINGS, ensure_local_mapping, require_captured_reference
 
 
-def load_mapping(path):
-    if path.resolve() == DEFAULT_MAPPING and not path.exists():
-        ensure_local_mapping()
+def load_mapping(path, side=None):
+    """Load one arm's mapping and reference. ``config['ids']`` holds its J1..J7 servo IDs."""
+    for default_side, default_path in DEFAULT_MAPPINGS.items():
+        if path.resolve() == default_path and not path.exists():
+            ensure_local_mapping(default_side)
     config = json.loads(path.read_text())
     reference = json.loads((path.parent / config['reference_file']).read_text())
     baseline = reference['reference_counts']
     angles, signs = config['reference_joint_deg'], config['signs']
-    if config['side'] != 'left' or reference['side'] != 'left':
-        raise ValueError('This preview only supports the left arm')
+    if config.get('side') not in SIDES or reference.get('side') != config['side']:
+        raise ValueError('Mapping and reference must name the same arm: left or right')
+    if side is not None and config['side'] != side:
+        raise ValueError(f"Expected a {side} arm mapping, got {config['side']}: {path}")
+    ids = config.setdefault('ids', list(DEFAULT_IDS[config['side']]))
+    if (len(ids) != 7 or len(set(ids)) != 7
+            or not all(isinstance(i, int) and not isinstance(i, bool) and 0 <= i <= 252 for i in ids)):
+        raise ValueError('Mapping ids must be seven unique servo IDs for J1..J7')
+    if reference.get('ids', ids) != ids:
+        raise ValueError('Reference was captured with different servo IDs than the mapping')
     if any(len(v) != 7 for v in (baseline, angles, signs)):
         raise ValueError('Mapping must contain seven values per field')
     if any(s not in (-1, 1) for s in signs):
@@ -72,12 +83,14 @@ class ContinuousEncoderMapping:
         return mapped_degrees(self.unwrapped, self.config, self.baseline)
 
 
-def positions(sample):
+def positions(sample, ids=tuple(range(1, 8))):
+    """J1..J7 counts for one arm; the sample may also hold the other arm's IDs."""
     rows = sample['motors']
-    if sorted(r['id'] for r in rows) != list(range(1, 8)):
-        raise ValueError('Sample needs exactly one reading for each ID 1..7')
+    found = [r['id'] for r in rows]
+    if len(found) != len(set(found)) or not set(ids) <= set(found):
+        raise ValueError(f'Sample needs exactly one reading for each ID {list(ids)}')
     by_id = {r['id']: r['position'] for r in rows}
-    counts = [by_id[i] for i in range(1, 8)]
+    counts = [by_id[i] for i in ids]
     if not all(math.isfinite(v) for v in counts):
         raise ValueError('Sample contains nonfinite positions')
     return counts
@@ -94,7 +107,8 @@ def make_model(scene, config):
     else:
         model = mujoco.MjModel.from_xml_path(str(scene))
     data = mujoco.MjData(model)
-    addresses = [model.joint(name).qposadr[0] for name in JOINTS]
+    side = config.get('side', 'left')
+    addresses = [model.joint(name).qposadr[0] for name in ROBOT_JOINTS[side]]
     data.qpos[addresses] = [math.radians(q) for q in config['reference_joint_deg']]
     mujoco.mj_forward(model, data)
     root = model.body('maver_x4_asm_7_urdf_SLDASM_base_link').id
@@ -108,7 +122,7 @@ def make_model(scene, config):
             model.geom_matid[i] = -1
             model.geom_rgba[i] = [.72, .79, .86, 1]
     model.vis.headlight.ambient[:] = [.6, .6, .6]
-    wrist = model.body('maver_x4_asm_7_urdf_SLDASM_link_7').id
+    wrist = model.body(WRIST_LINKS[side]).id
     center = (data.xpos[root] + data.xpos[wrist]) / 2
     return model, data, addresses, center.copy()
 
@@ -129,7 +143,8 @@ def main(argv=None):
     parser.add_argument('--read', action='store_true', help='Terminal-only reader; use --read --help for capture/log options')
     parser.add_argument('--reset', action='store_true', help='Capture a new software reference, then continue live preview')
     parser.add_argument('--log', type=Path, help='New live JSONL log; default is a timestamped runs file')
-    parser.add_argument('--mapping', type=Path, default=DEFAULT_MAPPING)
+    parser.add_argument('--side', choices=SIDES, default='left', help='Arm to preview (default: %(default)s)')
+    parser.add_argument('--mapping', type=Path, help='Arm mapping (default: local <side>_mapping_draft.json)')
     parser.add_argument('--scene', type=Path, help='Optional existing MJCF; default builds repository assets')
     parser.add_argument('--port', default='/dev/cu.usbserial-FTAAMPJG')
     parser.add_argument('--baud', type=int, default=1_000_000)
@@ -137,6 +152,7 @@ def main(argv=None):
     parser.add_argument('--view', choices=['side', 'front'], default='side')
     parser.add_argument('--headless', action='store_true', help='Offline reference/replay check without GUI')
     args = parser.parse_args(argv)
+    args.mapping = args.mapping or DEFAULT_MAPPINGS[args.side]
     if args.reset:
         if args.replay or args.headless:
             parser.error('--reset requires a live GUI preview')
@@ -155,7 +171,8 @@ def main(argv=None):
         reset_requested.set()
     try:
         import mujoco
-        config, baseline = load_mapping(args.mapping)
+        config, baseline = load_mapping(args.mapping, args.side)
+        ids = tuple(config['ids'])
         if args.live and not args.reset:
             require_captured_reference(config)
         encoder_mapping = ContinuousEncoderMapping(config, baseline)
@@ -166,7 +183,7 @@ def main(argv=None):
             if not replay:
                 raise ValueError('Replay contains no samples')
             for row in replay:
-                positions(row)
+                positions(row, ids)
             if any(b['monotonic_s'] < a['monotonic_s'] for a, b in zip(replay, replay[1:])):
                 raise ValueError('Replay timestamps are not ordered')
         model, data, addresses, center = make_model(args.scene, config)
@@ -183,14 +200,14 @@ def main(argv=None):
                 viewer.cam.azimuth = 270 if args.view == 'side' else 180
             viewer.sync()
         if args.live:
-            reader = Reader(args.port, args.baud)
+            reader = Reader(args.port, args.baud, ids=ids)
             inventory = reader.inventory()
             stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-            log_path = args.log or RUNS / f'preview_{stamp}.jsonl'
+            log_path = args.log or RUNS / f'preview_{args.side}_{stamp}.jsonl'
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log = log_path.open('x')
             log.write(json.dumps(dict(kind='inventory', port=args.port, baud=args.baud,
-                                     side='left', motors=inventory,
+                                     side=args.side, motors=inventory,
                                      hardware_checks='DYNAMIXEL Wizard')) + '\n')
             print(f'Log: {log_path}', flush=True)
             print('Press R in the viewer to reset the software reference: 3 seconds to prepare, '
@@ -216,11 +233,11 @@ def main(argv=None):
                     if tick < due:
                         time.sleep(min(due - tick, .02))
                         continue
-                counts = positions(sample)
+                counts = positions(sample, ids)
             else:
                 if reader:
                     sample = reader.sample()
-                    counts = positions(sample)
+                    counts = positions(sample, ids)
                     log.write(json.dumps(dict(kind='sample', **sample)) + '\n')
                     log.flush()
                     window.append(sample)
@@ -236,14 +253,14 @@ def main(argv=None):
                     if reset_deadline is not None and sample['monotonic_s'] >= reset_deadline:
                         reset_deadline = None
                         try:
-                            captured = reference(list(window), inventory)
+                            captured = reference(list(window), inventory, args.side, ids)
                         except RuntimeError as exc:
                             print(f'Reference unchanged: {exc}. Press R to retry.', flush=True)
                         else:
                             from reset_leader_reference import install_reference
                             stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
                             ref_path, backup = install_reference(args.mapping, captured, stamp)
-                            config, baseline = load_mapping(args.mapping)
+                            config, baseline = load_mapping(args.mapping, args.side)
                             encoder_mapping = ContinuousEncoderMapping(config, baseline)
                             log.write(json.dumps(dict(kind='reference_reset', reference_file=str(ref_path),
                                                      reference_counts=baseline,

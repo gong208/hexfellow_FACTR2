@@ -166,7 +166,7 @@ class BackendComponent(DABaseInterface):
                  execute=False, period_s=.004, command_timeout_s=.1, feedback_timeout_s=.1,
                  submit_delay_s=0., time_budget=.003, receipts=None, startup_lift_m=None,
                  sim_leader_position=False, sim_position_gains=None, left_gravity_compensation=True,
-                 record_next=False):
+                 record_next=False, sim_leader_arms=('left',)):
         if type(record_next) is not bool:
             raise ValueError('record_next must be true or false')
         # Opt-in NEXT free-motion samples (next_log.py); write-only, never fed back.
@@ -180,6 +180,13 @@ class BackendComponent(DABaseInterface):
             raise ValueError('Zero left gravity feedforward requires simulation leader position mode')
         self.left_gravity_compensation = left_gravity_compensation
         self.sim_leader_position = sim_leader_position
+        from .robot.joints import leader_arm_joints
+        # Arms driven by absolute leader targets; gains and the (historically
+        # named) left_gravity_compensation flag apply to each of them.
+        self.sim_leader_arms = tuple(sim_leader_arms)
+        leader_arm_joints(self.sim_leader_arms)
+        if self.sim_leader_arms != ('left',) and not sim_leader_position:
+            raise ValueError('Leader arm selection requires simulation leader position mode')
         super().__init__(name, [frames,feedback,backend_status,control_status,measured,plant_state]
                          +([receipts] if receipts is not None else []), time_budget)
         self.receipts = receipts
@@ -217,18 +224,21 @@ class BackendComponent(DABaseInterface):
             if self.sim_leader_position:
                 metadata['sim_leader_position'] = True
                 metadata['left_gravity_compensation'] = self.left_gravity_compensation
+                metadata['sim_leader_arms'] = list(self.sim_leader_arms)
                 if self.sim_position_gains is not None:
-                    from .control.leader_position import left_position_servo
-                    servo = left_position_servo(profile.mit_servo, self.sim_position_gains)
+                    from .control.leader_position import leader_position_servo
+                    servo = leader_position_servo(profile.mit_servo, self.sim_position_gains, self.sim_leader_arms)
                     profile = replace(profile, mit_servo=servo)
                     metadata['actuation_limits'].update(kp=list(servo.kp), kd=list(servo.kd))
             stream = StreamContract(self.command_timeout, self.feedback_timeout, metadata=metadata,
-                                    sim_leader_position=self.sim_leader_position)
+                                    sim_leader_position=self.sim_leader_position,
+                                    leader_arms=self.sim_leader_arms)
             if self.backend == 'simulation':
                 from .simulation import SimulationPlant
                 driver = SimulationPlant(root/self.scene, output, submit_delay_s=self.submit_delay,
                                          effort_limits=metadata['effort_limits_nm'], profile=profile,
                                          left_gravity_compensation=self.left_gravity_compensation,
+                                         leader_arms=self.sim_leader_arms,
                                          lift_speed_limit_m_s=metadata['velocity_bounds']['maver_x4_asm_URDF_joint_1'])
             else:
                 from .native import NativeDriver

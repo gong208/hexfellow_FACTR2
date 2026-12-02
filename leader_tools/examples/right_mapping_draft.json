@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "side": "right",
+  "calibrated": false,
+  "reference_status": "needs_capture",
+  "reference_file": "right_reference_example.json",
+  "ids": [
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17
+  ],
+  "reference_joint_deg": [
+    -90,
+    90,
+    -90,
+    0,
+    0,
+    0,
+    0
+  ],
+  "signs": [
+    1,
+    -1,
+    -1,
+    -1,
+    -1,
+    1,
+    1
+  ],
+  "counts_per_turn": 4096,
+  "encoder_branch_handling": "nearest_reference_at_start_then_continuous_unwrap",
+  "note": "Example for the mirrored right leader. reference_joint_deg is the sagittal mirror of the left reference (right q = (-,+,-,+,-,+,-) * left q). Signs are derived from the left signs and the CAD's rotated (not mirrored) right servos; verify each joint direction with \"preview --side right --live\" before following."
+}

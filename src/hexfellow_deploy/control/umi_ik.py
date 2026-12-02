@@ -14,7 +14,7 @@ import numpy as np
 import yaml
 
 from ..interfaces.contract import validate_sensor_packet
-from ..robot.joints import JOINTS, LEFT, RIGHT, LIFT, SIDES
+from ..robot.joints import JOINTS, LEFT, RIGHT, LIFT, SIDES, leader_arm_joints
 from ..robot.upstream import PROJECT_ROOT, load_umi, umi_revision
 from .velocity_limits import arm_velocity_bounds
 from .lift_limits import FIXED_LIFT_MAX_M
@@ -169,11 +169,16 @@ class UMIPinkIK:
         self.tracking_requested = True
 
     def configure_left_leader_gain(self, gain_s_inv):
+        self.configure_leader_gain(gain_s_inv, ('left',))
+
+    def configure_leader_gain(self, gain_s_inv, arms):
+        """Scale the joint objective only on the leader-driven arms."""
         if (isinstance(gain_s_inv, bool) or not isinstance(gain_s_inv, (float, int))
                 or not np.isfinite(gain_s_inv) or gain_s_inv <= 0):
             raise ValueError("Leader joint gain must be finite and positive")
+        names = leader_arm_joints(arms)
         gains = np.ones(self.core.model.nv)
-        gains[[self.indices[name] for name in LEFT]] = gain_s_inv
+        gains[[self.indices[name] for name in names]] = gain_s_inv
         self.leader_posture_gains = gains
 
     def track_joints(self, joints, *, expires_s):

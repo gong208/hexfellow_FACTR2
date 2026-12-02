@@ -20,12 +20,15 @@ class ControlComponent(DABaseInterface):
     def __init__(self, name, request, status, frames, feedback, backend_status, workspace,
                  output, period_s, time_budget, health_timeout_s=.1, startup_carry=False,
                  inject_every=0, inject_delay_s=0., receipts=None, interactive_hardware=False, leader_joint_control=False,
-                 leader_joint_gain_s_inv=DEFAULT_LEADER_JOINT_GAIN_S_INV):
+                 leader_joint_gain_s_inv=DEFAULT_LEADER_JOINT_GAIN_S_INV, leader_arms=('left',)):
         super().__init__(name, [request, status, frames, feedback, backend_status]
                          +([receipts] if receipts is not None else []), time_budget)
         self.interactive_hardware = interactive_hardware
         self.leader_joint_control = leader_joint_control
         self.leader_joint_gain_s_inv = leader_joint_gain_s_inv
+        from .robot.joints import leader_arm_joints
+        self.leader_arms = tuple(leader_arms)
+        leader_arm_joints(self.leader_arms)
         if leader_joint_control and interactive_hardware:
             raise ValueError("Leader joint input is simulation-only")
         self.receipts = receipts
@@ -97,8 +100,10 @@ class ControlComponent(DABaseInterface):
             mirror = plant.metadata.get('sim_leader_position', False)
             if mirror and (not self.leader_joint_control or self.startup_carry):
                 raise ValueError("Absolute position mirroring requires a dedicated simulation leader session")
+            if mirror and tuple(plant.metadata.get('sim_leader_arms', ['left'])) != self.leader_arms:
+                raise ValueError("Controller and backend disagree on which arms follow the leader")
             if self.leader_joint_control and not mirror:
-                executor.ik.configure_left_leader_gain(self.leader_joint_gain_s_inv)
+                executor.ik.configure_leader_gain(self.leader_joint_gain_s_inv, self.leader_arms)
             from .manual_tcp import ManualTCPControl
             manual = ManualTCPControl(executor, self.period) if self.interactive_hardware else None
             executor.ik.control_clock = time.monotonic
@@ -119,7 +124,8 @@ class ControlComponent(DABaseInterface):
                 limits = plant.metadata['actuation_limits']
                 generate_reference = SimLeaderPosition(
                     executor.ik, kp=limits['kp'], kd=limits['kd'],
-                    left_gravity_compensation=plant.metadata.get('left_gravity_compensation', True)).tick
+                    left_gravity_compensation=plant.metadata.get('left_gravity_compensation', True),
+                    leader_arms=self.leader_arms).tick
                 executor.ik.report['actuation'] = 'Absolute leader position -> simulated MIT servo'
             if self.startup_carry:
                 executor.start_carry(load_ik_pose(DEFAULT_STARTUP_POSE), plant.read())
@@ -176,7 +182,8 @@ class ControlComponent(DABaseInterface):
                         elif request["operation"] == "joint_target":
                             if not self.leader_joint_control:
                                 raise ValueError("Joint input is not enabled for this controller")
-                            executor.submit_left_joints(request["joint_positions"], measured, expires_s=float(request["expires_s"]))
+                            executor.submit_leader_joints(request["joint_positions"], measured,
+                                                          expires_s=float(request["expires_s"]), arms=self.leader_arms)
                         elif request["operation"] == "target":
                             observed = request["observed"]
                             if started-observed["timestamp_s"] > 90:

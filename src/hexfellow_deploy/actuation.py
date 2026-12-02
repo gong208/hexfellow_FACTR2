@@ -21,7 +21,7 @@ def decode_mit(value):
 class StreamContract:
     """Command liveness is separate from the clock of feedback used by IK."""
     def __init__(self, timeout_s, feedback_timeout_s, *, metadata=None, clock=time.monotonic,
-                 sim_leader_position=False):
+                 sim_leader_position=False, leader_arms=('left',)):
         if not all(math.isfinite(v) and v > 0 for v in (timeout_s, feedback_timeout_s)):
             raise ValueError('Stream timeouts must be finite and positive')
         self.timeout, self.feedback_timeout, self.clock = timeout_s, feedback_timeout_s, clock
@@ -29,6 +29,11 @@ class StreamContract:
         self.fault = None
         self.limits = None if metadata is None else metadata['actuation_limits']
         self.sim_leader_position = sim_leader_position
+        from hexfellow_deploy.robot.joints import LEFT, RIGHT, leader_arm_joints
+        leader = leader_arm_joints(leader_arms)
+        # Arm joints (LEFT+RIGHT order) that keep continuity and effort admission
+        # in absolute leader mode: every arm that is not leader-driven.
+        self.checked_arm_joints = np.array([i for i, n in enumerate(LEFT+RIGHT) if n not in leader], dtype=int)
         self.previous_position = None
         self.previous_velocity = None
         self.previous_acceleration = None
@@ -81,11 +86,11 @@ class StreamContract:
         step_velocity = (q[1:]-self.previous_position[1:])/dt
         arms = slice(None)
         if self.sim_leader_position:
-            # Only left position targets can step. The MIT damping term uses
+            # Only leader-arm position targets can step. The MIT damping term uses
             # zero desired velocity, independently of the sampled target steps.
             if np.any(velocity) or np.any(base):
                 raise ValueError('Absolute leader targets require zero desired velocity and a fixed base')
-            arms = slice(len(LEFT), None)
+            arms = self.checked_arm_joints
         if not np.allclose(step_velocity[arms], mit.velocity[arms], atol=1e-6, rtol=0):
             raise ValueError('Discontinuous MIT position reference')
         if self.locked_lift_position is not None and (

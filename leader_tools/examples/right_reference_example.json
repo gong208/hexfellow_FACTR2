@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "side": "right",
+  "calibrated": false,
+  "reference_counts": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "note": "Placeholder only. Not measured encoder calibration.",
+  "ids": [
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17
+  ]
+}

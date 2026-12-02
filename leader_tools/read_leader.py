@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only commissioning for the user's left XM430/XC330 leader.
+"""Read-only commissioning for the XM430/XC330 leader arms (left or right).
 
 Only PING, READ and SYNC_READ instructions are sent. No torque/goal/config writes.
 This tool does not command Hexfellow or turn encoder counts into calibrated angles.
@@ -14,10 +14,13 @@ import statistics
 import sys
 import time
 
+from arms import DEFAULT_IDS, ROBOT_JOINTS, SIDES, joint_by_id
 from paths import RUNS
 
-IDS = tuple(range(1, 8))
-JOINTS = [f"maver_x4_asm_7_urdf_SLDASM_joint_{i}" for i in IDS]
+# Left-arm defaults kept for existing callers; other sides pass ids explicitly.
+IDS = DEFAULT_IDS['left']
+JOINTS = list(ROBOT_JOINTS['left'])
+JOINT_BY_ID = joint_by_id(DEFAULT_IDS)
 
 
 def signed(value, bits):
@@ -25,7 +28,11 @@ def signed(value, bits):
 
 
 class Reader:
-    def __init__(self, device, baud, *, positions_only=False):
+    def __init__(self, device, baud, *, positions_only=False, ids=IDS):
+        ids = tuple(ids)
+        if not ids or len(set(ids)) != len(ids) or not all(isinstance(i, int) and 0 <= i <= 252 for i in ids):
+            raise ValueError('Servo IDs must be unique integers 0..252')
+        self.ids = ids
         from dynamixel_sdk import PortHandler, PacketHandler, GroupSyncRead
         self.port = PortHandler(device)
         self.packet = PacketHandler(2.0)
@@ -42,7 +49,7 @@ class Reader:
                 self.low_latency = True
             self.start, self.length = (132, 4) if positions_only else (64, 83)
             self.group = GroupSyncRead(self.port, self.packet, self.start, self.length)
-            for motor in IDS:
+            for motor in self.ids:
                 if not self.group.addParam(motor):
                     raise RuntimeError(f"Cannot add ID {motor}")
             if self.low_latency:
@@ -67,10 +74,10 @@ class Reader:
 
     def inventory(self):
         rows = []
-        for motor in IDS:
+        for motor in self.ids:
             model, result, error = self.packet.ping(self.port, motor)
             self.check(result, error, motor)
-            row = dict(id=motor, model_number=model, joint=JOINTS[motor-1])
+            row = dict(id=motor, model_number=model, joint=JOINT_BY_ID.get(motor))
             for name, addr, size in [("firmware", 6, 1), ("drive_mode", 10, 1),
                                      ("operating_mode", 11, 1), ("homing_offset", 20, 4)]:
                 read = getattr(self.packet, f"read{size}ByteTxRx")
@@ -86,7 +93,7 @@ class Reader:
         if result != 0:
             raise RuntimeError(self.packet.getTxRxResult(result))
         rows = []
-        for motor in IDS:
+        for motor in self.ids:
             if not self.group.isAvailable(motor, self.start, self.length):
                 raise RuntimeError(f"Missing fresh data for ID {motor}")
             get = lambda addr, size: self.group.getData(motor, addr, size)
@@ -114,16 +121,21 @@ class Reader:
             self.port.closePort()
 
 
-def reference(samples, inventory):
+def reference(samples, inventory, side='left', ids=None):
+    if side not in SIDES:
+        raise ValueError(f'Unknown arm side: {side}')
     if len(samples) < 5 or samples[-1]['monotonic_s']-samples[0]['monotonic_s'] < .8:
         raise RuntimeError("Not enough recent samples to capture a reference")
+    ids = tuple(ids or DEFAULT_IDS[side])
     positions = []
-    for index in range(7):
-        values = [s['motors'][index]['position'] for s in samples]
+    for motor in ids:
+        values = [row['position'] for s in samples for row in s['motors'] if row['id'] == motor]
+        if len(values) != len(samples):
+            raise RuntimeError(f"ID {motor}: missing from capture samples")
         if max(values)-min(values) > 12:
-            raise RuntimeError(f"ID {index+1}: arm moved during capture; hold still and retry")
+            raise RuntimeError(f"ID {motor}: arm moved during capture; hold still and retry")
         positions.append(statistics.median(values))
-    return dict(schema_version=1, side='left', calibrated=False,
+    return dict(schema_version=1, side=side, calibrated=False, ids=list(ids),
         captured_utc=datetime.now(timezone.utc).isoformat(), motor_inventory=inventory,
         reference_counts=positions, reference_joint_rad=None, signs=None,
         note='Raw stationary pose only. Identify physical pose and signs before mapping. '
@@ -132,6 +144,9 @@ def reference(samples, inventory):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--side', choices=SIDES, default='left',
+                        help='Arm to read (default: %(default)s; left IDs 1..7, right IDs 11..17)')
+    parser.add_argument('--ids', type=int, nargs=7, help='Override the seven J1..J7 servo IDs')
     parser.add_argument('--port', default='/dev/cu.usbserial-FTAAMPJG')
     parser.add_argument('--baud', type=int, default=1_000_000)
     parser.add_argument('--hz', type=float, default=20)
@@ -149,18 +164,19 @@ def main(argv=None):
         parser.error('capture file already exists; use a new name')
     if args.log is None:
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-        args.log = RUNS/f'left_{stamp}.jsonl'
+        args.log = RUNS/f'{args.side}_{stamp}.jsonl'
     args.log.parent.mkdir(parents=True, exist_ok=True)
     reader = None
     count = 0
     try:
         with args.log.open('x') as log:
-            reader = Reader(args.port, args.baud)
+            ids = tuple(args.ids or DEFAULT_IDS[args.side])
+            reader = Reader(args.port, args.baud, ids=ids)
             inventory = reader.inventory()
             log.write(json.dumps(dict(kind='inventory', port=args.port, baud=args.baud,
-                                      side='left', motors=inventory,
+                                      side=args.side, motors=inventory,
                                       hardware_checks='DYNAMIXEL Wizard'))+'\n')
-            print('READ ONLY | hardware checks: DYNAMIXEL Wizard | ID 1..7 -> left J1..J7', flush=True)
+            print(f'READ ONLY | hardware checks: DYNAMIXEL Wizard | IDs {list(ids)} -> {args.side} J1..J7', flush=True)
             print('Position = raw encoder counts; delta_deg = change since first sample, NOT robot angles.')
             print(f'Log: {args.log}', flush=True)
             start = time.monotonic()
@@ -188,7 +204,7 @@ def main(argv=None):
                     next_print = tick+.2
                 time.sleep(max(0, 1/args.hz-(time.monotonic()-tick)))
             if args.capture:
-                data = reference(list(window), inventory)
+                data = reference(list(window), inventory, args.side, ids)
                 data['hardware_checks'] = 'DYNAMIXEL Wizard'
                 with args.capture.open('x') as output:
                     json.dump(data, output, indent=2)

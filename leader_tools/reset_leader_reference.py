@@ -15,8 +15,9 @@ import sys
 import tempfile
 import time
 
+from arms import SIDES
 from preview_leader import load_mapping
-from paths import DEFAULT_MAPPING, RUNS
+from paths import DEFAULT_MAPPINGS, RUNS
 from read_leader import Reader, reference
 
 
@@ -28,7 +29,9 @@ def install_reference(mapping_path, captured, stamp):
     values = captured['reference_counts']
     if captured['side'] != config['side'] or len(values) != 7 or not all(math.isfinite(v) for v in values):
         raise ValueError('Reference must contain seven finite positions for this arm')
-    ref_path = mapping_path.parent/f'left_reference_{stamp}.json'
+    if captured.get('ids', config['ids']) != config['ids']:
+        raise ValueError('Captured servo IDs differ from the mapping ids')
+    ref_path = mapping_path.parent/f"{config['side']}_reference_{stamp}.json"
     backup = mapping_path.with_name(f'{mapping_path.stem}.backup_{stamp}{mapping_path.suffix}')
     captured = dict(captured, hardware_checks='DYNAMIXEL Wizard',
         note='Stationary leader pose assigned to the existing software reference angles. '
@@ -71,16 +74,18 @@ def install_reference(mapping_path, captured, stamp):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mapping', type=Path, default=DEFAULT_MAPPING)
+    parser.add_argument('--side', choices=SIDES, default='left')
+    parser.add_argument('--mapping', type=Path, help='Default: local <side>_mapping_draft.json')
     parser.add_argument('--port', default='/dev/cu.usbserial-FTAAMPJG')
     parser.add_argument('--baud', type=int, default=1_000_000)
     parser.add_argument('--seconds', type=float, default=5)
     args = parser.parse_args()
+    args.mapping = args.mapping or DEFAULT_MAPPINGS[args.side]
     if not math.isfinite(args.seconds) or args.seconds < 2:
         parser.error('--seconds must be finite and at least 2')
     reader = None
     try:
-        config, _ = load_mapping(args.mapping)
+        config, _ = load_mapping(args.mapping, args.side)
         print('SOFTWARE REFERENCE RESET | READ ONLY | hardware checks: DYNAMIXEL Wizard', flush=True)
         print(f"Current physical pose will map to {config['reference_joint_deg']} degrees.", flush=True)
         print('Hold the intended hanging pose still. No motor movement or settings writes.', flush=True)
@@ -88,9 +93,9 @@ def main():
             print(f'Capture starts in {remaining}...', flush=True)
             time.sleep(1)
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-        log_path = RUNS/f'reference_reset_{stamp}.jsonl'
+        log_path = RUNS/f'reference_reset_{args.side}_{stamp}.jsonl'
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        reader = Reader(args.port, args.baud)
+        reader = Reader(args.port, args.baud, ids=config['ids'])
         inventory = reader.inventory()
         window = deque()
         start = time.monotonic()
@@ -106,13 +111,13 @@ def main():
                 while window[0]['monotonic_s'] < sample['monotonic_s']-1:
                     window.popleft()
                 time.sleep(max(0., .05-(time.monotonic()-tick)))
-        captured = reference(list(window), inventory)
+        captured = reference(list(window), inventory, args.side, config['ids'])
         reader.close()
         reader = None
         ref_path, backup = install_reference(args.mapping, captured, stamp)
         print(f"New reference counts: {captured['reference_counts']}")
         print(f'Reference saved: {ref_path}\nPrevious mapping backed up: {backup}')
-        print('Restart preview from repository root: bash scripts/leader.sh preview --live')
+        print(f'Restart preview from repository root: bash scripts/leader.sh preview --side {args.side} --live')
         print('Preview and simulation both use this reference. Signs and reference angles are unchanged.')
         return 0
     except KeyboardInterrupt:

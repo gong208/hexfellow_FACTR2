@@ -12,7 +12,8 @@ import sys
 import time
 import uuid
 
-from paths import HERE, ROOT as DEPLOY, DEFAULT_MAPPING, RUNS, require_captured_reference
+from arms import ROBOT_JOINTS, parse_arms
+from paths import HERE, ROOT as DEPLOY, DEFAULT_MAPPING, DEFAULT_MAPPINGS, RUNS, require_captured_reference
 
 
 def supervise(topics, finished, parent, output):
@@ -53,20 +54,27 @@ def main():
     parser.add_argument('--seconds', type=float)
     parser.add_argument('--leader-mode', choices=('qp', 'position'), default='qp',
                         help='Constrained QP or absolute MIT position targets (default: %(default)s)')
+    parser.add_argument('--arms', choices=('left', 'right', 'both'), default='left',
+                        help='Leader arm(s) to follow (default: %(default)s)')
     parser.add_argument('--no-gravity-compensation', action='store_true',
-                        help='Use zero MIT feedforward on the simulated left arm in position mode')
+                        help='Use zero MIT feedforward on the simulated leader arm(s) in position mode')
     parser.add_argument('--position-gains', type=Path,
-                        help='Left joint MIT gains YAML (position mode default: leader_tools/position_gains.yaml)')
+                        help='J1..J7 MIT gains YAML applied to each leader arm '
+                             '(position mode default: leader_tools/position_gains.yaml)')
     parser.add_argument('--leader-hz', type=int, choices=(20, 100),
                         help='Leader target rate (default: position 100 Hz, qp 20 Hz)')
     parser.add_argument('--leader-joint-gain', type=float, default=DEFAULT_LEADER_JOINT_GAIN_S_INV,
-                        help='QP left-arm tracking gain in 1/s (default: %(default)s)')
+                        help='QP leader-arm tracking gain in 1/s (default: %(default)s)')
     parser.add_argument('--record-next', action='store_true',
                         help='Record NEXT free-motion samples (q, qd, torque, active command) in the run output')
-    parser.add_argument('--port', default='/dev/cu.usbserial-FTAAMPJG')
-    parser.add_argument('--mapping', type=Path, default=DEFAULT_MAPPING)
+    parser.add_argument('--port', default='/dev/cu.usbserial-FTAAMPJG',
+                        help='Serial port of the left leader, and of both when they share one bus')
+    parser.add_argument('--right-port', help='Right leader serial port if it has its own U2D2 (default: --port)')
+    parser.add_argument('--mapping', type=Path, default=DEFAULT_MAPPING, help='Left arm mapping')
+    parser.add_argument('--right-mapping', type=Path, default=DEFAULT_MAPPINGS['right'], help='Right arm mapping')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
+    arms = parse_arms(args.arms)
     if args.no_gravity_compensation and args.leader_mode != 'position':
         parser.error('--no-gravity-compensation requires --leader-mode position')
     if args.position_gains and args.leader_mode != 'position':
@@ -80,17 +88,22 @@ def main():
         parser.error('Live following requires the viewer')
     if args.demo and args.seconds is None:
         args.seconds = 20
-    args.mapping = args.mapping.resolve()
+    mappings = {'left': args.mapping.resolve(), 'right': args.right_mapping.resolve()}
     if args.replay:
         args.replay = args.replay.resolve()
-    output = (args.output or RUNS/('sim_left_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'))).resolve()
-    output.mkdir(parents=True, exist_ok=False)
     from preview_leader import load_mapping
-    config, _ = load_mapping(args.mapping)
+    configs = {side: load_mapping(mappings[side], side)[0] for side in arms}
     if args.live:
-        require_captured_reference(config)
-    (output/'leader_mapping.json').write_text(args.mapping.read_text())
-    (output/'leader_reference.json').write_text((args.mapping.parent/config['reference_file']).read_text())
+        for config in configs.values():
+            require_captured_reference(config)
+    label = 'both' if len(arms) == 2 else arms[0]
+    output = (args.output or RUNS/(f'sim_{label}_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'))).resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    for side in arms:
+        prefix = '' if side == 'left' else 'right_'
+        (output/f'{prefix}leader_mapping.json').write_text(mappings[side].read_text())
+        (output/f'{prefix}leader_reference.json').write_text(
+            (mappings[side].parent/configs[side]['reference_file']).read_text())
     from omegaconf import OmegaConf
     import yaml
     from hexfellow_deploy.workspace import activate
@@ -108,8 +121,9 @@ def main():
     for entity in scene['entities']:
         if 'mesh_asset' in entity:
             entity['mesh_asset']['mjcf'] = str((source_scene.parent/entity['mesh_asset']['mjcf']).resolve())
-    from read_leader import JOINTS
-    scene['robot']['initial_joints'].update(zip(JOINTS, [math.radians(q) for q in config['reference_joint_deg']]))
+    for side in arms:
+        scene['robot']['initial_joints'].update(
+            zip(ROBOT_JOINTS[side], [math.radians(q) for q in configs[side]['reference_joint_deg']]))
     scene_path = output/'leader_scene.yaml'
     scene_path.write_text(yaml.safe_dump(scene))
     cfg = OmegaConf.load(DEPLOY/'configs/simulation.yaml')
@@ -117,6 +131,7 @@ def main():
     cfg.interface.backend.execute = False
     cfg.interface.backend.sim_leader_position = args.leader_mode == 'position'
     if args.leader_mode == 'position':
+        cfg.interface.backend.sim_leader_arms = list(arms)
         cfg.interface.backend.left_gravity_compensation = not args.no_gravity_compensation
         gain_file = args.position_gains or HERE/'position_gains.yaml'
         cfg.interface.backend.sim_position_gains = yaml.safe_load(gain_file.read_text())
@@ -126,21 +141,26 @@ def main():
     cfg.interface.control.startup_carry = False
     cfg.interface.control.leader_joint_control = True
     cfg.interface.control.leader_joint_gain_s_inv = args.leader_joint_gain
+    cfg.interface.control.leader_arms = list(arms)
     del cfg.interface.dashboard
     cfg.topics.viewer_status = dict(_target_='hexfellow_deploy.topics.JsonTopic', prefix='${topic_prefix}')
     mode = 'live' if args.live else 'replay' if args.replay else 'demo'
     cfg.interface.viewer = dict(_target_='leader_sim_input.LeaderSimInput', name='leader_sim_input',
         plant_state='${topic:plant_state}', feedback='${topic:feedback}', request='${topic:request}',
         status='${topic:status}', backend_status='${topic:backend_status}', viewer_status='${topic:viewer_status}',
-        output='${output}', mapping=str(args.mapping), mode=mode, replay=str(args.replay) if args.replay else None,
-        port=args.port, leader_hz=leader_hz, headless=args.headless, seconds=args.seconds, backend='simulation')
+        output='${output}', mapping=str(mappings['left']), mode=mode, replay=str(args.replay) if args.replay else None,
+        port=args.port, leader_hz=leader_hz, headless=args.headless, seconds=args.seconds, backend='simulation',
+        arms=list(arms), right_mapping=str(mappings['right']) if 'right' in arms else None,
+        right_port=args.right_port)
     config_path = output/'launch_config.yaml'
     OmegaConf.save(cfg, config_path)
     _, topics, manager = build(config_path, camera=False)
     (output/'invocation.json').write_text(json.dumps(dict(mode=mode, serial_opened=bool(args.live),
         backend='simulation', hardware_execution=False, leader_mode=args.leader_mode, leader_hz=leader_hz,
+        arms=list(arms),
         output=str(output), seconds=args.seconds, record_next=args.record_next), indent=2))
-    print(f'Leader mode: {args.leader_mode} | Leader targets: {leader_hz} Hz | Run output: {output}', flush=True)
+    print(f"Leader arms: {', '.join(arms)} | Leader mode: {args.leader_mode} | "
+          f'Leader targets: {leader_hz} Hz | Run output: {output}', flush=True)
     finished = mp.Event()
     watcher = mp.Process(target=supervise, args=(topics, finished, os.getpid(), output), daemon=True)
     watcher.start()
